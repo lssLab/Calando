@@ -639,21 +639,20 @@ mod tests {
 
     #[test]
     fn concise_notice_names_the_environment_and_separates_the_wsl_vm() {
-        // The 2026-11-13 Windows notice: one WSL Claude session, Windows reported 1551 MiB left.
+        // A large guest estimate must not mask a low host reading.
         let event = json!({
             "type":"pressure-episode", "status":"active", "source":"windows-LAPTOP-1",
             "platform":"windows", "headroom_mb":1551, "capacity_mb":16108,
-            "memory_lines":["Total free: 7.9 of 15.7 GB", "Windows free: 1.5 of 6.1 GB",
-            "WSL free: 6.4 of 9.6 GB"], "restricted":0, "paused":0,
+            "memory_lines":["Windows available: 1.5 of 15.7 GiB",
+            "WSL available: 6.5 of 9.7 GiB (includes reclaimable cache)"], "restricted":0, "paused":0,
             "message":"[Calando] MEMORY PROTECTION ACTIVE\nWhy: long prose"
         });
         assert_eq!(
             concise_message(&event),
             "Memory protection on\n\
              Windows (LAPTOP-1)\n\
-             Total free: 7.9 of 15.7 GB\n\
-             Windows free: 1.5 of 6.1 GB\n\
-             WSL free: 6.4 of 9.6 GB\n\
+             Windows available: 1.5 of 15.7 GiB\n\
+             WSL available: 6.5 of 9.7 GiB (includes reclaimable cache)\n\
              Action: New heavy work is on hold. Running work continues."
         );
         let recovered = json!({

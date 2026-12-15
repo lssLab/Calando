@@ -165,6 +165,19 @@ delay a new subagent or large task through federation, but the WSL supervisor
 cannot pause that Windows CLI and the Windows supervisor cannot pause the WSL
 App Server.
 
+### Reading Windows and WSL memory together
+
+Windows reports available memory against the full host capacity. WSL reports how
+much it can use inside its guest limit, including reclaimable cache. The two
+readings overlap. Do not add them. When Windows identifies the WSL VM, Calando
+shows its working set separately. Multiple distributions can share that VM.
+Calando shows one guest reading, preferring the local distribution in WSL.
+
+A guest may reuse resident pages during ordinary host pressure. If Windows
+reports imminent exhaustion, Calando keeps the host decision in the admission
+check even when the guest appears to have room. This does not force a cache
+flush or change VM settings.
+
 ## How are terminals and agents controlled?
 
 ### 1. Claude Code and Codex CLI

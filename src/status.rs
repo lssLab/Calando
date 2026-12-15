@@ -628,6 +628,20 @@ pub fn human(status: &Value) -> String {
             display(status.get("memory_capacity_source"), "?"),
             display(status.get("age_s"), "?")
         ),
+    ]);
+    // Show the same two readings as the pressure notice. Ignore older pooled totals.
+    lines.extend(
+        array(status, "memory_lines")
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|line| {
+                line.starts_with("Windows available: ")
+                    || line.starts_with("WSL available: ")
+                    || line.starts_with("WSL VM working set: ")
+            })
+            .map(str::to_owned),
+    );
+    lines.extend([
         format!(
             "Tracked CLI processes: roots={} children={} RSS={} MiB",
             display(status.get("tracked_roots"), "0"),
@@ -1423,6 +1437,16 @@ mod tests {
         ));
         fs::create_dir(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn human_status_exposes_host_and_guest_without_a_pooled_total() {
+        let state = json!({"running":true,"platform":"wsl","mem_available_mb":4096,"memory_capacity_mb":8192,
+            "memory_lines":["Windows available: 0.5 of 16.0 GiB","WSL available: 4.0 of 8.0 GiB (includes reclaimable cache)","Total free: 4.5 of 16.0 GB"]});
+        let message = human(&state);
+        assert!(message.contains("Windows available: 0.5 of 16.0 GiB"));
+        assert!(message.contains("WSL available: 4.0 of 8.0 GiB"));
+        assert!(!message.contains("Total free:"));
     }
 
     #[test]

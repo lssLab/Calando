@@ -6624,17 +6624,18 @@ fn windows_vm_held_mb(platform: &str, processes: &BTreeMap<u32, ProcessInfo>) ->
     }
     let held: u64 = processes
         .values()
-        .filter(|process| process.name.to_ascii_lowercase().starts_with("vmmem"))
+        // Generic vmmem can include other Hyper-V guests.
+        .filter(|process| {
+            process.name.eq_ignore_ascii_case("vmmemWSL")
+                || process.name.eq_ignore_ascii_case("vmmemWSL.exe")
+        })
         .map(|process| process.rss_mb)
         .sum();
     (held > 0).then_some(held)
 }
 
-/// How the machine's RAM splits between this machine's environments, as lines for a person.
-/// The parts add up to the machine: a fixed or ballooned VM owns the memory it reports, the WSL
-/// VM owns what the Windows host measures it holding right now, and the host owns the rest. A
-/// container lives inside its host's share and is shown, not added. An environment that cannot
-/// be placed (older Calando, VM size unknown) gets its own line outside the total, never a guess.
+/// WSL MemAvailable covers reclaimable pages inside a shared utility VM.
+/// It cannot be added to host availability or subtracted from host capacity.
 fn memory_split_lines(local: &Value, vm_held_mb: Option<u64>, peers: &[Value]) -> Vec<String> {
     let gb = |mb: u64| format!("{:.1}", mb as f64 / 1024.0);
     let field = |state: &Value, key: &str| state.get(key).and_then(Value::as_u64);
@@ -6654,14 +6655,25 @@ fn memory_split_lines(local: &Value, vm_held_mb: Option<u64>, peers: &[Value]) -
             .cloned(),
     );
     let kind = |state: &Value| match text(state, "topology").as_str() {
-        "" if text(state, "instance").starts_with("wsl-") => "wsl2".to_owned(),
-        "" if text(state, "instance").starts_with("windows-") => "native".to_owned(),
+        "" if text(state, "platform") == "wsl" || text(state, "instance").starts_with("wsl-") => {
+            "wsl2".to_owned()
+        }
+        "" if text(state, "platform") == "windows"
+            || text(state, "instance").starts_with("windows-") =>
+        {
+            "native".to_owned()
+        }
         other => other.to_owned(),
     };
     let label = |state: &Value| {
         let source = text(state, "instance");
         let (prefix, host) = source.split_once('-').unwrap_or((source.as_str(), ""));
-        let os = match prefix {
+        let platform = text(state, "platform");
+        let os = match if platform.is_empty() {
+            prefix
+        } else {
+            &platform
+        } {
             "windows" => "Windows",
             "wsl" => "WSL",
             "darwin" | "macos" => "macOS",
@@ -6692,41 +6704,48 @@ fn memory_split_lines(local: &Value, vm_held_mb: Option<u64>, peers: &[Value]) -
     } else {
         field(host, "vm_held_mb")
     };
-    let used_of = |state: &Value| {
-        Some(field(state, "memory_capacity_mb")?.saturating_sub(field(state, "mem_available_mb")?))
-    };
+    // Distributions can sample the same VM. Prefer the local reading in WSL,
+    // otherwise the freshest complete guest sample. Never sum distributions.
+    let has_wsl = all.iter().any(|v| kind(v) == "wsl2")
+        || (label(host) == "Windows" && held.is_some_and(|n| n > 0));
     let mut parts = Vec::new();
     let mut outside = Vec::new();
     let mut shares = 0;
     let mut free_total = host_free;
-    let wsl: Vec<&Value> = all.iter().filter(|state| kind(state) == "wsl2").collect();
-    if !wsl.is_empty() {
-        let used: Option<u64> = wsl.iter().map(|state| used_of(state)).sum();
-        let limit = wsl
+    if has_wsl {
+        parts.push(format!(
+            "{} available: {} of {} GiB",
+            label(host),
+            gb(host_free),
+            gb(machine)
+        ));
+        let guest = all
             .iter()
-            .filter_map(|state| field(state, "memory_capacity_mb"))
-            .max();
-        match (held, used) {
-            (Some(held), Some(used)) => {
-                let free = held.saturating_sub(used);
-                let mut line = format!("WSL free: {} of {} GB", gb(free), gb(held));
-                if let Some(limit) = limit.filter(|limit| *limit > held) {
-                    line.push_str(&format!(
-                        " (grows up to {} GB, taking from Windows)",
-                        gb(limit)
-                    ));
+            .filter_map(|v| {
+                if kind(v) != "wsl2" {
+                    return None;
                 }
-                parts.push(line);
-                shares += held;
-                free_total += free;
-            }
-            _ => outside.extend(wsl.iter().filter_map(|state| {
-                Some(format!(
-                    "WSL free: {} of {} GB (not in total: its VM size is not measured)",
-                    gb(field(state, "mem_available_mb")?),
-                    gb(field(state, "memory_capacity_mb")?)
-                ))
-            })),
+                let available = field(v, "mem_available_mb")?;
+                let limit = field(v, "memory_capacity_mb")?;
+                if limit == 0 || available > limit {
+                    return None;
+                }
+                let stamp = v.get("ts").and_then(Value::as_f64).unwrap_or_default();
+                Some((text(v, "instance") == instance, stamp, available, limit))
+            })
+            .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        if let Some((_, _, available, limit)) = guest {
+            parts.push(format!(
+                "WSL available: {} of {} GiB (includes reclaimable cache)",
+                gb(available),
+                gb(limit)
+            ));
+        }
+        if let Some(held) = held.filter(|n| *n > 0 && label(host) == "Windows") {
+            parts.push(format!(
+                "WSL VM working set: {} GiB (included in Windows usage)",
+                gb(held)
+            ));
         }
     }
     for state in &all {
@@ -6744,8 +6763,10 @@ fn memory_split_lines(local: &Value, vm_held_mb: Option<u64>, peers: &[Value]) -
                     gb(free),
                     gb(capacity)
                 ));
-                shares += capacity;
-                free_total += free;
+                if !has_wsl {
+                    shares += capacity;
+                    free_total += free;
+                }
             }
             "container" => outside.push(format!(
                 "{} free: {} of {} GB (inside {})",
@@ -6762,6 +6783,10 @@ fn memory_split_lines(local: &Value, vm_held_mb: Option<u64>, peers: &[Value]) -
                 gb(capacity)
             )),
         }
+    }
+    if has_wsl {
+        parts.extend(outside);
+        return parts;
     }
     if shares == 0 {
         // Only the host is known: nothing to split.
@@ -7956,7 +7981,28 @@ mod tests {
     }
 
     #[test]
-    fn windows_notice_figures_count_only_the_vm_and_co_resident_wsl_use() {
+    fn wsl_distributions_share_one_budget_even_without_a_working_set() {
+        let host =
+            json!({"instance":"windows-host","mem_available_mb":512,"memory_capacity_mb":8192});
+        let older = json!({"instance":"wsl-first","mem_available_mb":1024,"memory_capacity_mb":4096,"ts":1.0});
+        let latest = json!({"instance":"wsl-second","mem_available_mb":3072,"memory_capacity_mb":4096,"ts":2.0});
+        let incomplete = json!({"instance":"wsl-other","memory_capacity_mb":4096,"ts":3.0});
+        let lines = memory_split_lines(&host, None, &[latest.clone(), incomplete, older.clone()]);
+        assert_eq!(
+            lines,
+            [
+                "Windows available: 0.5 of 8.0 GiB",
+                "WSL available: 3.0 of 4.0 GiB (includes reclaimable cache)"
+            ]
+        );
+        assert!(
+            memory_split_lines(&older, None, &[host, latest])[1]
+                .starts_with("WSL available: 1.0 of 4.0 GiB")
+        );
+    }
+
+    #[test]
+    fn windows_and_wsl_report_independent_memory_views() {
         let process = |pid: u32, name: &str, rss_mb: u64| {
             (
                 pid,
@@ -7976,10 +8022,12 @@ mod tests {
         let processes = BTreeMap::from([
             process(10, "vmmemWSL", 9830),
             process(11, "chrome.exe", 400),
+            process(12, "vmmem", 2048),
+            process(13, "vmmemOther", 1024),
         ]);
         assert_eq!(windows_vm_held_mb("windows", &processes), Some(9830));
         assert_eq!(windows_vm_held_mb("wsl", &processes), None);
-        // Both sides report the same split of the 15.7 GB machine.
+        // Both sides must preserve the actual host capacity.
         let windows = json!({"instance":"windows-LAPTOP-1","topology":"native",
             "mem_available_mb":1551,"memory_capacity_mb":16108,"vm_held_mb":9830});
         let wsl = json!({"instance":"wsl-LAPTOP-1","topology":"wsl2",
@@ -7987,6 +8035,14 @@ mod tests {
         let vm = json!({"instance":"linux-vm1","topology":"vm-fixed",
             "mem_available_mb":1024,"memory_capacity_mb":2048});
         let old = json!({"instance":"linux-box","mem_available_mb":512,"memory_capacity_mb":1024});
+        let host_only = memory_split_lines(&windows, Some(9830), &[]);
+        assert_eq!(
+            host_only,
+            [
+                "Windows available: 1.5 of 15.7 GiB",
+                "WSL VM working set: 9.6 GiB (included in Windows usage)"
+            ]
+        );
         let from_windows = memory_split_lines(
             &windows,
             Some(9830),
@@ -7997,9 +8053,9 @@ mod tests {
         assert_eq!(
             from_windows,
             [
-                "Total free: 8.9 of 15.7 GB",
-                "Windows free: 1.5 of 4.1 GB",
-                "WSL free: 6.4 of 9.6 GB (grows up to 9.7 GB, taking from Windows)",
+                "Windows available: 1.5 of 15.7 GiB",
+                "WSL available: 6.5 of 9.7 GiB (includes reclaimable cache)",
+                "WSL VM working set: 9.6 GiB (included in Windows usage)",
                 "VM Linux (vm1) free: 1.0 of 2.0 GB",
                 "Linux free: 0.5 of 1.0 GB (not in total: update Calando there)",
             ]

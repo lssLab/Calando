@@ -67,29 +67,42 @@ fn level_json(level: Level) -> Value {
     serde_json::to_value(level).expect("level serializes")
 }
 
-/// The peers whose pressure counts for this environment's admission. New work in WSL that fits
-/// in memory its VM already holds takes nothing more from Windows, so Windows pressure holds WSL
-/// work only when the VM would have to grow. The daemon and every hook use this one rule.
+/// A WSL guest can often reuse resident pages during ordinary host pressure.
+/// Never discount an imminent host collapse, ambiguous VM ownership or an
+/// incomplete sample. The daemon and hooks use the same decision.
 pub fn admission_peers(local: &Value, mut peers: Vec<Value>) -> Vec<Value> {
-    let number = |key: &str| local.get(key).and_then(Value::as_f64);
+    if local.get("platform").and_then(Value::as_str) != Some("wsl") {
+        return peers;
+    }
     let is_windows = |peer: &Value| {
-        peer.get("instance")
-            .and_then(Value::as_str)
-            .is_some_and(|instance| instance.starts_with("windows-"))
-    };
-    let windows_vm_held = peers
-        .iter()
-        .find(|peer| is_windows(peer))
-        .and_then(|peer| peer.get("vm_held_mb")?.as_f64());
-    if local.get("platform").and_then(Value::as_str) == Some("wsl")
-        && let (Some(held), Some(capacity), Some(available)) = (
-            windows_vm_held,
-            number("memory_capacity_mb"),
-            number("mem_available_mb"),
+        peer.get("platform").and_then(Value::as_str).map_or_else(
+            || {
+                peer.get("instance")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.starts_with("windows-"))
+            },
+            |name| name == "windows",
         )
-        && held - (capacity - available)
-            >= number("new_fanout_floor_mb").unwrap_or(512.0)
-                + number("expected_burst_mb").unwrap_or(0.0)
+    };
+    let mut hosts = peers.iter().filter(|v| is_windows(v));
+    let Some(host) = hosts.next() else {
+        return peers;
+    };
+    if hosts.next().is_some()
+        || host.get("collapse_imminent").and_then(Value::as_bool) == Some(true)
+    {
+        return peers;
+    }
+    let number = |key: &str| local.get(key).and_then(Value::as_f64);
+    if let (Some(held), Some(capacity), Some(available)) = (
+        host.get("vm_held_mb").and_then(Value::as_f64),
+        number("memory_capacity_mb"),
+        number("mem_available_mb"),
+    ) && capacity > 0.0
+        && (0.0..=capacity).contains(&available)
+        && held.min(capacity) - (capacity - available)
+            >= number("new_fanout_floor_mb").unwrap_or(512.0).max(0.0)
+                + number("expected_burst_mb").unwrap_or(0.0).max(0.0)
     {
         peers.retain(|peer| !is_windows(peer));
     }
@@ -2375,6 +2388,19 @@ mod tests {
         });
         let roomy = effective_admission_state(&wsl, Some(vec![windows_red.clone()]));
         assert_eq!(roomy["admission_level"], "GREEN");
+        let mut imminent = windows_red.clone();
+        imminent["collapse_imminent"] = json!(true);
+        let limited = effective_admission_state(&wsl, Some(vec![imminent]));
+        assert_eq!(limited["admission_level"], "RED");
+        let mut scarce = wsl.clone();
+        scarce["mem_available_mb"] = json!(200);
+        let mut oversized = windows_red.clone();
+        oversized["vm_held_mb"] = json!(16384);
+        assert_eq!(admission_peers(&scarce, vec![oversized]).len(), 1);
+        assert_eq!(
+            admission_peers(&wsl, vec![windows_red.clone(), windows_red.clone()]).len(),
+            2
+        );
         let mut full = windows_red;
         full["vm_held_mb"] = json!(2500);
         let growing = effective_admission_state(&wsl, Some(vec![full]));
