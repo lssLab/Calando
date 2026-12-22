@@ -1421,20 +1421,20 @@ mod tests {
 
     #[test]
     fn budget_totals_separate_theoretical_from_currently_possible() {
-        let unconstrained = view(7941.0, Some(16108.0), &[]);
-        assert_eq!(unconstrained.current_mb(), 7941.0);
+        let unconstrained = view(8192.0, Some(16384.0), &[]);
+        assert_eq!(unconstrained.current_mb(), 8192.0);
 
-        let host_claimed = view(7941.0, Some(16108.0), &[12288.0]);
-        assert_eq!(host_claimed.current_mb(), 16108.0 - 12288.0);
+        let host_claimed = view(8192.0, Some(16384.0), &[12288.0]);
+        assert_eq!(host_claimed.current_mb(), 16384.0 - 12288.0);
 
-        let small_claims = view(7941.0, Some(16108.0), &[4000.0, 2000.0]);
-        assert_eq!(small_claims.current_mb(), 7941.0);
+        let small_claims = view(8192.0, Some(16384.0), &[4000.0, 2000.0]);
+        assert_eq!(small_claims.current_mb(), 8192.0);
 
-        let over_committed = view(7941.0, Some(16108.0), &[17000.0]);
+        let over_committed = view(8192.0, Some(16384.0), &[17000.0]);
         assert_eq!(over_committed.current_mb(), 0.0);
 
-        let alone = view(7941.0, None, &[]);
-        assert_eq!(alone.physical_mb, 7941.0);
-        assert_eq!(alone.current_mb(), 7941.0);
+        let alone = view(8192.0, None, &[]);
+        assert_eq!(alone.physical_mb, 8192.0);
+        assert_eq!(alone.current_mb(), 8192.0);
     }
 }

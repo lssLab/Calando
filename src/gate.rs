@@ -1807,7 +1807,7 @@ mod tests {
             "ts":now_epoch(), "level":"YELLOW", "distress":"critical",
             "action":"observe", "admission_action":"observe",
             "admission_distress":"critical", "mem_available_mb":8854,
-            "memory_capacity_mb":9945, "leak_suspects":[], "stopped_pids":[],
+            "memory_capacity_mb":10240, "leak_suspects":[], "stopped_pids":[],
             "recent_incidents":[]
         });
         assert!(
@@ -2378,12 +2378,12 @@ mod tests {
         // number or the VM's size. Hooks apply the same WSL rule as the daemon.
         let wsl = json!({
             "level":"GREEN", "action":"allow", "local_admission_level":"GREEN",
-            "platform":"wsl", "memory_capacity_mb":9945, "mem_available_mb":7630,
+            "platform":"wsl", "memory_capacity_mb":10240, "mem_available_mb":7680,
             "new_fanout_floor_mb":512.0
         });
         let windows_red = json!({
             "level":"RED", "action":"drain", "instance":"windows-host", "platform":"windows",
-            "mem_available_mb":1098, "memory_capacity_mb":16108, "vm_held_mb":8607,
+            "mem_available_mb":1024, "memory_capacity_mb":16384, "vm_held_mb":8704,
             "commit_reachable_mb":14000, "ts": crate::platform::now_epoch()
         });
         let roomy = effective_admission_state(&wsl, Some(vec![windows_red.clone()]));

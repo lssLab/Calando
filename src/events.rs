@@ -642,29 +642,29 @@ mod tests {
         // A large guest estimate must not mask a low host reading.
         let event = json!({
             "type":"pressure-episode", "status":"active", "source":"windows-LAPTOP-1",
-            "platform":"windows", "headroom_mb":1551, "capacity_mb":16108,
-            "memory_lines":["Windows available: 1.5 of 15.7 GiB",
-            "WSL available: 6.5 of 9.7 GiB (includes reclaimable cache)"], "restricted":0, "paused":0,
+            "platform":"windows", "headroom_mb":1536, "capacity_mb":16384,
+            "memory_lines":["Windows available: 1.5 of 16.0 GiB",
+            "WSL available: 6.5 of 10.0 GiB (includes reclaimable cache)"], "restricted":0, "paused":0,
             "message":"[Calando] MEMORY PROTECTION ACTIVE\nWhy: long prose"
         });
         assert_eq!(
             concise_message(&event),
             "Memory protection on\n\
              Windows (LAPTOP-1)\n\
-             Windows available: 1.5 of 15.7 GiB\n\
-             WSL available: 6.5 of 9.7 GiB (includes reclaimable cache)\n\
+             Windows available: 1.5 of 16.0 GiB\n\
+             WSL available: 6.5 of 10.0 GiB (includes reclaimable cache)\n\
              Action: New heavy work is on hold. Running work continues."
         );
         let recovered = json!({
             "type":"pressure-episode", "status":"recovered", "source":"wsl-Ubuntu-LAPTOP-1",
-            "platform":"wsl", "headroom_mb":8192, "capacity_mb":9945, "duration_s":33,
+            "platform":"wsl", "headroom_mb":8192, "capacity_mb":10240, "duration_s":33,
             "paused":1
         });
         assert_eq!(
             concise_message(&recovered),
             "Memory protection off\n\
              WSL (Ubuntu-LAPTOP-1)\n\
-             WSL free: 8.0 of 9.7 GB\n\
+             WSL free: 8.0 of 10.0 GB\n\
              Paused processes: 1\n\
              Duration: 33 s\n\
              Action: None. Normal operation resumed."
@@ -765,8 +765,8 @@ mod tests {
             "action":"hold",
             "cause":"adaptive-pressure-assessment",
             "attribution":"external",
-            "headroom_mb":3838,
-            "capacity_mb":16108,
+            "headroom_mb":3840,
+            "capacity_mb":16384,
             "tte_s":45.4,
             "message":"Memory action changed to Hold; TTE=Some(45.4)s."
         });

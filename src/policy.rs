@@ -1237,7 +1237,7 @@ mod tests {
             "wsl",
             &MemorySnapshot {
                 available_mb: 382,
-                capacity_mb: 7941,
+                capacity_mb: 8192,
                 capacity_source: "wsl-test".to_owned(),
             },
             &NativePressure::default(),
@@ -1258,7 +1258,7 @@ mod tests {
             "wsl",
             &MemorySnapshot {
                 available_mb: 334,
-                capacity_mb: 7941,
+                capacity_mb: 8192,
                 capacity_source: "wsl-test".to_owned(),
             },
             &NativePressure::default(),
@@ -1383,7 +1383,7 @@ mod tests {
     fn ample_normal_headroom_never_holds_on_slope_alone_but_the_real_reserve_boundary_does() {
         let snapshot = |available| MemorySnapshot {
             available_mb: available,
-            capacity_mb: 7941,
+            capacity_mb: 8192,
             capacity_source: "wsl-test".to_owned(),
         };
         let ample_decline = [
@@ -1801,7 +1801,7 @@ mod tests {
             "wsl",
             &MemorySnapshot {
                 available_mb: 8854,
-                capacity_mb: 9945,
+                capacity_mb: 10240,
                 capacity_source: "regression-fixture".to_owned(),
             },
             &NativePressure {

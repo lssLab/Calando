@@ -8195,32 +8195,32 @@ mod tests {
             )
         };
         let processes = BTreeMap::from([
-            process(10, "vmmemWSL", 9830),
+            process(10, "vmmemWSL", 9728),
             process(11, "chrome.exe", 400),
             process(12, "vmmem", 2048),
             process(13, "vmmemOther", 1024),
         ]);
-        assert_eq!(windows_vm_held_mb("windows", &processes), Some(9830));
+        assert_eq!(windows_vm_held_mb("windows", &processes), Some(9728));
         assert_eq!(windows_vm_held_mb("wsl", &processes), None);
         // Both sides must preserve the actual host capacity.
         let windows = json!({"instance":"windows-LAPTOP-1","topology":"native",
-            "mem_available_mb":1551,"memory_capacity_mb":16108,"vm_held_mb":9830});
+            "mem_available_mb":1536,"memory_capacity_mb":16384,"vm_held_mb":9728});
         let wsl = json!({"instance":"wsl-LAPTOP-1","topology":"wsl2",
-            "mem_available_mb":6648,"memory_capacity_mb":9945});
+            "mem_available_mb":6656,"memory_capacity_mb":10240});
         let vm = json!({"instance":"linux-vm1","topology":"vm-fixed",
             "mem_available_mb":1024,"memory_capacity_mb":2048});
         let old = json!({"instance":"linux-box","mem_available_mb":512,"memory_capacity_mb":1024});
-        let host_only = memory_split_lines(&windows, Some(9830), &[]);
+        let host_only = memory_split_lines(&windows, Some(9728), &[]);
         assert_eq!(
             host_only,
             [
-                "Windows available: 1.5 of 15.7 GiB",
-                "WSL VM working set: 9.6 GiB (included in Windows usage)"
+                "Windows available: 1.5 of 16.0 GiB",
+                "WSL VM working set: 9.5 GiB (included in Windows usage)"
             ]
         );
         let from_windows = memory_split_lines(
             &windows,
-            Some(9830),
+            Some(9728),
             &[wsl.clone(), vm.clone(), old.clone()],
         );
         let from_wsl = memory_split_lines(&wsl, None, &[windows, vm, old]);
@@ -8228,9 +8228,9 @@ mod tests {
         assert_eq!(
             from_windows,
             [
-                "Windows available: 1.5 of 15.7 GiB",
-                "WSL available: 6.5 of 9.7 GiB (includes reclaimable cache)",
-                "WSL VM working set: 9.6 GiB (included in Windows usage)",
+                "Windows available: 1.5 of 16.0 GiB",
+                "WSL available: 6.5 of 10.0 GiB (includes reclaimable cache)",
+                "WSL VM working set: 9.5 GiB (included in Windows usage)",
                 "VM Linux (vm1) free: 1.0 of 2.0 GB",
                 "Linux free: 0.5 of 1.0 GB (not in total: update Calando there)",
             ]
@@ -8447,7 +8447,7 @@ mod tests {
         let mut supervisor = Supervisor::new(Some(root.join("runtime.json")));
         let mut observation = assessment_for(Action::Observe, "unknown");
         observation.mem_available_mb = 8854;
-        observation.memory_capacity_mb = 9945;
+        observation.memory_capacity_mb = 10240;
         observation.distress = "critical".to_owned();
         observation.time_to_recovery_reserve_s = Some(1380.8);
         observation.trajectory_confirmed = false;
@@ -10113,7 +10113,7 @@ mod tests {
 
         let mut observation = assessment_for(Action::Observe, "unknown");
         observation.mem_available_mb = 8854;
-        observation.memory_capacity_mb = 9945;
+        observation.memory_capacity_mb = 10240;
         observation.distress = "critical".to_owned();
         observation.time_to_recovery_reserve_s = Some(1380.8);
         observation.trajectory_confirmed = false;

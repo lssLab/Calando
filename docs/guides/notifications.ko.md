@@ -80,8 +80,8 @@ Telegram 메시지는 영어로, 첫 줄은 상태, 둘째 줄은 환경, 그 �
 ```text
 Memory protection on
 Windows (LAPTOP-1)
-Free: 1.5 of 15.7 GB
-WSL VM: holds 9.6 GB, uses 3.2 GB
+Free: 1.5 of 16 GB
+WSL VM: holds 9.5 GB, uses 3.2 GB
 Action: New heavy work is on hold. Running work continues.
 ```
 
