@@ -37,8 +37,8 @@ environment. Calando follows the `codex ... app-server` process, not the desktop
   does not require the unsigned native Windows supervisor or a Smart App Control change.
 - That WSL instance cannot measure or pause the Windows App UI process or a separate Windows-native
   Claude Code or Codex CLI. Install the Windows supervisor as well when those Windows processes must
-  be covered; the Windows and WSL instances then share admission through federation while retaining
-  local PID control.
+  be covered. Each instance then brakes its own agents and keeps local PID control; WSL applies the
+  Windows decision only when the host is seconds from its commit limit.
 - A native Windows or macOS App Server uses the supervisor in that OS. An App Server actually
   running in Linux, another WSL distribution, a VM, or a PID-isolated container uses the supervisor
   inside that environment. The same rule applies even if the window or client that requested it is
@@ -55,7 +55,10 @@ cross-environment admission and the combined `calando status` view are unavailab
 
 The federation reader does not whitelist a Windows/WSL pair. Windows, WSL, Linux, and macOS peers
 inside one host-local memory boundary use the same snapshot contract, and only the strictest valid
-new-work decision from the last ten seconds is applied. Windows/WSL is special only because the
+new-work decision from the last ten seconds is applied. The one exception is a WSL guest and its
+Windows host: the guest applies the host's decision only when the host is seconds from its commit
+limit, and before that the host asks the guest for clean file cache instead (see How it works).
+Windows/WSL is otherwise special only because the
 shared path can be discovered automatically. macOS and Linux hosts, dynamic VMs, containers, and
 nested environments use the shared folder for their actual boundary. Give cloned guests or
 containers with the same hostname unique `MEMORY_SUPERVISOR_INSTANCE` values.
@@ -177,7 +180,7 @@ yet been claimed as a completed hours-long real-VPS model soak.
 | --- | --- | --- |
 | Linux / WSL | `/proc/meminfo` limited by every enclosing cgroup v1/v2 ceiling | OS low-memory signals (PSI, reclaim, swap, and out-of-memory counters), `/proc/<pid>`, PID start ticks, TTY identity |
 | macOS | `sysctl hw.memsize`; free/inactive/purgeable pages from `vm_stat` | kernel pressure level when exposed, primary `vm_stat` pageout/compression trends, `ps` start time and TTY |
-| Windows | `GlobalMemoryStatusEx` physical memory | `GetPerformanceInfo` commit headroom, cached CIM process inventory, creation identity, console/ConPTY evidence |
+| Windows | `GlobalMemoryStatusEx` physical memory | `GetPerformanceInfo` commit headroom plus page file growth room (registry `PagingFiles`, `GetDiskFreeSpaceExW`), cached CIM process inventory, creation identity, console/ConPTY evidence |
 
 Linux checks every cgroup ancestor rather than trusting an unlimited leaf. If the macOS
 pressure-level sysctl cannot be read, `vm_stat` counters remain available but native pressure is

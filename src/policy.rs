@@ -281,6 +281,9 @@ pub struct NativePressure {
     pub full_avg10: f64,
     pub state: String,
     pub commit_remaining_mb: Option<u64>,
+    /// Windows only: how much the commit limit can still rise because a page file may grow
+    /// before its volume fills. `None` when the page file settings could not be read.
+    pub commit_growth_room_mb: Option<u64>,
     pub reclaim_total: f64,
     pub swap_total: f64,
     pub oom_total: u64,
@@ -294,11 +297,21 @@ impl Default for NativePressure {
             full_avg10: 0.0,
             state: "normal".to_owned(),
             commit_remaining_mb: None,
+            commit_growth_room_mb: None,
             reclaim_total: 0.0,
             swap_total: 0.0,
             oom_total: 0,
             confidence: "high".to_owned(),
         }
+    }
+}
+
+impl NativePressure {
+    /// Commit that can still be charged before allocations fail: what is left under the current
+    /// limit plus the room a growing page file can still add. Unknown growth counts as none.
+    pub fn commit_reachable_mb(&self) -> Option<u64> {
+        self.commit_remaining_mb
+            .map(|remaining| remaining.saturating_add(self.commit_growth_room_mb.unwrap_or(0)))
     }
 }
 
@@ -533,6 +546,12 @@ pub struct Assessment {
     pub native_confidence: String,
     pub native_state: String,
     pub commit_remaining_mb: Option<u64>,
+    /// Windows: commit still chargeable once page file growth is counted. This, not physical
+    /// availability, decides HOLD and DRAIN there.
+    #[serde(default)]
+    pub commit_reachable_mb: Option<u64>,
+    #[serde(default)]
+    pub commit_growth_room_mb: Option<u64>,
     pub reclaim_rate_s: f64,
     pub swap_rate_s: f64,
     pub oom_rate_s: f64,
@@ -543,6 +562,14 @@ pub struct Assessment {
     pub cli_hard_cap_remaining_mb: Option<f64>,
     pub cli_hard_cap_margin_mb: Option<f64>,
     pub cli_hard_cap_status: String,
+}
+
+impl Assessment {
+    /// The headroom braking decisions read: reachable commit on Windows, where a RAM shortage
+    /// only pages, and physical availability everywhere else (no commit figure is read there).
+    pub fn braking_headroom_mb(&self) -> u64 {
+        self.commit_reachable_mb.unwrap_or(self.mem_available_mb)
+    }
 }
 
 pub fn assess_pressure(
@@ -564,18 +591,26 @@ pub fn assess_pressure(
     let reclaim_rate = window_slope(history, HistoryKey::Reclaim, short_s).max(0.0);
     let swap_rate = window_slope(history, HistoryKey::Swap, short_s).max(0.0);
     let oom_rate = window_slope(history, HistoryKey::Oom, short_s).max(0.0);
+    // Windows answers a RAM shortage by trimming, compressing and paging: work slows, but nothing
+    // fails until the commit charge reaches the commit limit, and a system-managed page file
+    // raises that limit until its volume fills. Physical availability is therefore reported on
+    // Windows but never brakes work there; Linux, WSL and macOS keep braking on it.
+    let windows = platform == "windows";
+    let commit_reach = pressure.commit_reachable_mb();
     let physical_fall_rate = (-headroom_short).max(0.0);
     let commit_fall_rate = (-window_slope(history, HistoryKey::CommitRemaining, short_s)).max(0.0);
     let physical_tte =
         (physical_fall_rate >= 1.0).then(|| snapshot.available_mb as f64 / physical_fall_rate);
-    let commit_tte = pressure.commit_remaining_mb.and_then(|remaining| {
+    let commit_tte = commit_reach.and_then(|remaining| {
         (commit_fall_rate >= 1.0).then(|| remaining as f64 / commit_fall_rate)
     });
-    let tte = match (physical_tte, commit_tte) {
+    let braking_physical_tte = if windows { None } else { physical_tte };
+    let tte = match (braking_physical_tte, commit_tte) {
         (Some(left), Some(right)) => Some(left.min(right)),
         (left, right) => left.or(right),
     };
-    let fall_rate = physical_fall_rate.max(commit_fall_rate);
+    let braking_physical_fall = if windows { 0.0 } else { physical_fall_rate };
+    let fall_rate = braking_physical_fall.max(commit_fall_rate);
 
     let mut distress = if pressure.confidence == "low" || pressure.state == "unknown" {
         "unknown"
@@ -607,7 +642,7 @@ pub fn assess_pressure(
             }
         }
         "windows" => {
-            if let Some(remaining) = pressure.commit_remaining_mb {
+            if let Some(remaining) = commit_reach {
                 if remaining as f64 <= (snapshot.capacity_mb as f64 * 0.01).max(256.0) {
                     distress = "critical";
                 } else if remaining as f64 <= (snapshot.capacity_mb as f64 * 0.05).max(512.0) {
@@ -618,15 +653,16 @@ pub fn assess_pressure(
         _ => {}
     }
 
-    let physical_trajectory = sustained_directional_change(
-        history,
-        HistoryKey::Available,
-        1.0,
-        short_s,
-        reaction_s,
-        false,
-    );
-    let commit_trajectory = pressure.commit_remaining_mb.is_some()
+    let physical_trajectory = !windows
+        && sustained_directional_change(
+            history,
+            HistoryKey::Available,
+            1.0,
+            short_s,
+            reaction_s,
+            false,
+        );
+    let commit_trajectory = commit_reach.is_some()
         && sustained_directional_change(
             history,
             HistoryKey::CommitRemaining,
@@ -698,11 +734,10 @@ pub fn assess_pressure(
         "unknown"
     };
     let physical_reserve_distance = (snapshot.available_mb as f64 - reserve).max(0.0);
-    let commit_reserve_distance = pressure
-        .commit_remaining_mb
-        .map(|remaining| (remaining as f64 - reserve).max(0.0));
-    let physical_reserve_tte =
-        (physical_fall_rate >= 1.0).then(|| physical_reserve_distance / physical_fall_rate);
+    let commit_reserve_distance =
+        commit_reach.map(|remaining| (remaining as f64 - reserve).max(0.0));
+    let physical_reserve_tte = (!windows && physical_fall_rate >= 1.0)
+        .then(|| physical_reserve_distance / physical_fall_rate);
     let commit_reserve_tte = commit_reserve_distance
         .and_then(|remaining| (commit_fall_rate >= 1.0).then(|| remaining / commit_fall_rate));
     let reserve_tte = match (physical_reserve_tte, commit_reserve_tte) {
@@ -712,61 +747,61 @@ pub fn assess_pressure(
     let rapid_projection = tte.is_some_and(|time| time <= reaction_s * 12.0);
     let sustained_to_reserve = |deadline_s: f64| {
         reserve_tte.is_some_and(|time| time <= deadline_s)
-            && (sustained_exhaustion_risk(
-                history,
-                HistoryKey::Available,
-                physical_reserve_distance,
-                short_s,
-                deadline_s,
-                reaction_s,
-            ) || commit_reserve_distance.is_some_and(|remaining| {
-                sustained_exhaustion_risk(
+            && ((!windows
+                && sustained_exhaustion_risk(
                     history,
-                    HistoryKey::CommitRemaining,
-                    remaining,
+                    HistoryKey::Available,
+                    physical_reserve_distance,
                     short_s,
                     deadline_s,
                     reaction_s,
-                )
-            }))
+                ))
+                || commit_reserve_distance.is_some_and(|remaining| {
+                    sustained_exhaustion_risk(
+                        history,
+                        HistoryKey::CommitRemaining,
+                        remaining,
+                        short_s,
+                        deadline_s,
+                        reaction_s,
+                    )
+                }))
     };
     let reserve_within_one_reaction = sustained_to_reserve(reaction_s);
     let reserve_within_two_reactions = sustained_to_reserve(reaction_s * 2.0);
-    let below_reserve = snapshot.available_mb as f64 <= reserve
-        || pressure
-            .commit_remaining_mb
-            .is_some_and(|remaining| remaining as f64 <= reserve);
+    // On Windows the physical figures stay informational (see above); every capacity test below
+    // reads the reachable commit there.
+    let physical_at_most = |limit: f64| !windows && snapshot.available_mb as f64 <= limit;
+    let commit_at_most =
+        |limit: f64| commit_reach.is_some_and(|remaining| remaining as f64 <= limit);
+    let below_reserve = physical_at_most(reserve) || commit_at_most(reserve);
     // Native pressure is corroborating evidence, not a substitute for stopping distance.
     // In particular, a short Linux/WSL PSI-full spike can coexist with abundant, stable
     // headroom. Treating that signal alone as an imminent collapse bypassed the gradual
     // braking policy and could drain a light, single-session App workload. A new OOM event is
     // already a boundary failure, while Windows commit headroom is itself a capacity signal.
-    let native_boundary_failure = oom_rate > 0.0
-        || (platform == "windows"
-            && pressure
-                .commit_remaining_mb
-                .is_some_and(|remaining| remaining as f64 <= reserve));
+    let native_boundary_failure = oom_rate > 0.0 || (windows && commit_at_most(reserve));
     let collapse_imminent = native_boundary_failure || reserve_within_one_reaction;
-    let near_reserve = snapshot.available_mb as f64 <= reserve * 1.25
-        || pressure
+    // A page file grows only once the charge nears the current limit, and growing it takes time
+    // (Microsoft KB4055223). Until it has grown, the current limit holds new work back; only the
+    // reachable limit can drain work that is already running.
+    let page_file_growth_pending = windows
+        && pressure
             .commit_remaining_mb
-            .is_some_and(|remaining| remaining as f64 <= reserve * 1.25);
-    let elevated_reserve = snapshot.available_mb as f64 <= reserve * 2.0
-        || pressure
-            .commit_remaining_mb
-            .is_some_and(|remaining| remaining as f64 <= reserve * 2.0);
+            .is_some_and(|remaining| remaining as f64 <= reserve);
+    let near_reserve = physical_at_most(reserve * 1.25) || commit_at_most(reserve * 1.25);
+    let elevated_reserve = physical_at_most(reserve * 2.0) || commit_at_most(reserve * 2.0);
     let elevated_near_exhaustion =
         distress == "elevated" && (elevated_reserve || reserve_within_two_reactions);
-    let expansion_unsafe = (snapshot.available_mb as f64) < new_fanout_floor
-        || pressure
-            .commit_remaining_mb
-            .is_some_and(|remaining| (remaining as f64) < new_fanout_floor);
+    let expansion_unsafe = (!windows && (snapshot.available_mb as f64) < new_fanout_floor)
+        || commit_reach.is_some_and(|remaining| (remaining as f64) < new_fanout_floor);
     let action = if runtime_degraded {
         Action::Hold
     } else if collapse_imminent {
         Action::Drain
     } else if reserve_within_two_reactions
         || below_reserve
+        || page_file_growth_pending
         || elevated_near_exhaustion
         || expansion_unsafe
     {
@@ -806,6 +841,8 @@ pub fn assess_pressure(
         native_confidence: pressure.confidence.clone(),
         native_state: pressure.state.clone(),
         commit_remaining_mb: pressure.commit_remaining_mb,
+        commit_reachable_mb: commit_reach,
+        commit_growth_room_mb: pressure.commit_growth_room_mb,
         reclaim_rate_s: rounded(reclaim_rate, 2),
         swap_rate_s: rounded(swap_rate, 2),
         oom_rate_s: rounded(oom_rate, 3),
@@ -1922,5 +1959,91 @@ mod tests {
                 .is_some_and(|error| error.contains("MEMORY_SUPERVISOR_LEAK_SLOPE_MBS"))
         );
         fs::remove_file(finite_path).unwrap();
+    }
+
+    #[test]
+    fn windows_brakes_on_reachable_commit_and_only_reports_physical_shortage() {
+        let snapshot = |available| MemorySnapshot {
+            available_mb: available,
+            capacity_mb: 16_384,
+            capacity_source: "windows-test".to_owned(),
+        };
+        let falling = [
+            sample(0.0, 3000.0, 100.0),
+            sample(1.0, 2300.0, 100.0),
+            sample(2.0, 1600.0, 100.0),
+            sample(3.0, 900.0, 100.0),
+            sample(4.0, 200.0, 100.0),
+        ];
+        let ample_commit = NativePressure {
+            commit_remaining_mb: Some(12_000),
+            commit_growth_room_mb: Some(13_000),
+            ..NativePressure::default()
+        };
+        // Windows pages when RAM runs short; that slows work but fails nothing.
+        let windows = assess_pressure(
+            "windows",
+            &snapshot(200),
+            &ample_commit,
+            &falling,
+            1.0,
+            30.0,
+            false,
+        );
+        assert_eq!(windows.action, Action::Allow);
+        assert!(!windows.collapse_imminent);
+        assert_eq!(windows.commit_reachable_mb, Some(25_000));
+        assert!(windows.physical_time_to_exhaustion_s.is_some());
+        // The same physical fall inside a Linux or WSL kernel still brakes: there it ends in OOM.
+        let wsl = assess_pressure(
+            "wsl",
+            &snapshot(200),
+            &NativePressure::default(),
+            &falling,
+            1.0,
+            30.0,
+            false,
+        );
+        assert!(wsl.action >= Action::Hold);
+
+        // Near the current limit with room to grow the page file: new work waits for the growth,
+        // running work is not drained.
+        let growing = NativePressure {
+            commit_remaining_mb: Some(200),
+            commit_growth_room_mb: Some(8000),
+            ..NativePressure::default()
+        };
+        let steady = [sample(0.0, 4000.0, 100.0), sample(10.0, 4000.0, 100.0)];
+        let held = assess_pressure(
+            "windows",
+            &snapshot(4000),
+            &growing,
+            &steady,
+            1.0,
+            30.0,
+            false,
+        );
+        assert_eq!(held.action, Action::Hold);
+        assert!(!held.collapse_imminent);
+        assert_eq!(held.commit_reachable_mb, Some(8200));
+
+        // Without room to grow (or unknown room), the same charge is the wall itself.
+        for room in [Some(0), None] {
+            let wall = assess_pressure(
+                "windows",
+                &snapshot(4000),
+                &NativePressure {
+                    commit_remaining_mb: Some(200),
+                    commit_growth_room_mb: room,
+                    ..NativePressure::default()
+                },
+                &steady,
+                1.0,
+                30.0,
+                false,
+            );
+            assert_eq!(wall.action, Action::Drain);
+            assert!(wall.collapse_imminent);
+        }
     }
 }

@@ -83,7 +83,7 @@ calando status
 | --- | --- | --- | --- |
 | Linux·WSL | `MemTotal`을 모든 finite cgroup ancestor limit 중 최소값으로 축소 | `MemAvailable`과 각 cgroup의 `limit - current` 중 최소값 | PSI `some/full`, reclaim, swap, OOM counter |
 | macOS | `sysctl -n hw.memsize` | `vm_stat` free + inactive + purgeable page | 제공되는 kernel pressure level, pageout/compression·swap 추세 |
-| Windows | `GlobalMemoryStatusEx.totalPhys` | `GlobalMemoryStatusEx.availPhys` | `GetPerformanceInfo`의 commit limit - committed page |
+| Windows | `GlobalMemoryStatusEx.totalPhys` | `GlobalMemoryStatusEx.availPhys`. 표시만 하고 작업을 막는 데 쓰지 않는다 | 닿을 수 있는 커밋 여유. 작업을 미루거나 비우는 판단은 이 값으로만 한다. `GetPerformanceInfo`의 commit limit - committed page에 페이지 파일 하나가 더 커질 수 있는 몫을 더한다. 시스템 관리 파일은 max(3 × RAM, 4 GiB)까지, 볼륨의 1/8 이하로 커지고, 크기를 정한 파일은 설정한 최대값까지 커진다. 디스크 여유의 마지막 1 GiB는 넣지 않는다 |
 | 모든 VM guest | Guest 안에서 위 해당 OS 행 사용 | 고정·동적 VM 할당량이 이미 반영된 guest-visible 값 | Guest native pressure signal |
 
 Resolved capacity와 적응형 정책은 매 tick 다시 계산한다. VM dynamic memory나 cgroup이 바뀌어도 고정
@@ -93,7 +93,9 @@ machine-size profile 없이 반영한다. 주 sensor가 실패하면 보호 저�
 Calando는 container runtime, systemd unit, scheduler, 관리자가 이미 만든 enclosing cgroup
 limit를 **읽기만** 한다. Cgroup을 만들거나 CLI를 옮기거나 wrapper 명령을 요구하지 않는다.
 그래서 평소대로 실행한 `claude`·`codex`도 탐지하며, byte-exact cgroup 할당은 이 제품의 기본
-actuator가 아닌 선택적 외부 경계로 남는다.
+actuator가 아닌 선택적 외부 경계로 남는다. 쓰는 곳은 WSL의 한 곳뿐이다. Windows 호스트가 메모리를
+돌려 달라고 요청하면, 자기 사용자가 쓸 수 있는 가장 위 cgroup의 `memory.reclaim`에 `swappiness=0`으로
+써서 깨끗한 파일 캐시만 회수한다. 프로세스 메모리는 회수하지 않는다.
 
 Calando는 프로세스에 RAM을 할당하지 않는다. 고정 비율을 남기는 대신 실제 제동거리를 계산한다.
 
@@ -106,6 +108,9 @@ Calando는 프로세스에 RAM을 할당하지 않는다. 고정 비율을 남�
 신규 fan-out floor = min(자동 reserve + 신규 작업용 최소 호흡 구간 1회,
                           감지 capacity의 30%)
 ```
+
+Windows에서는 물리 항목을 빼고 소진 속도, reserve, floor를 모두 닿을 수 있는 커밋 여유로 잰다.
+Windows는 RAM이 모자라면 페이지 파일을 써서 느려질 뿐 실패하지 않기 때문이다.
 
 물리 여유 감소에는 이미 CLI 할당이 들어 있으므로 두 속도를 더해 같은 증가를 두 번 세지 않고
 `max`로 결합한다. 추세는 최소 표본 3개와 반응 구간 1회의 길이, 위험 방향 interval 60% 이상,

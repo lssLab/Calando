@@ -88,7 +88,7 @@ calando status
 | --- | --- | --- | --- |
 | Linux and WSL | `MemTotal`, reduced to the smallest finite cgroup ancestor limit | Minimum of `MemAvailable` and each finite `limit - current` cgroup remainder | PSI `some/full`, reclaim, swap, and OOM counters |
 | macOS | `sysctl -n hw.memsize` | `vm_stat` free + inactive + purgeable pages | Kernel pressure level when exposed, pageout/compression and swap trends |
-| Windows | `GlobalMemoryStatusEx.totalPhys` | `GlobalMemoryStatusEx.availPhys` | Commit limit minus committed pages from `GetPerformanceInfo` |
+| Windows | `GlobalMemoryStatusEx.totalPhys` | `GlobalMemoryStatusEx.availPhys`, shown only: it never holds work | Reachable commit, the only figure that holds or drains work: commit limit minus committed pages from `GetPerformanceInfo`, plus the room a single page file can still grow. A system-managed file grows to max(3 × RAM, 4 GiB), at most one eighth of its volume; a fixed one to its configured maximum; never into the last GiB of free space |
 | Any VM guest | The relevant row above as reported inside the guest | The guest-visible value, therefore already bounded by fixed or dynamic VM allocation | Guest-native pressure signals |
 
 The resolved capacity and adaptive policy are recalculated on every tick. A VM dynamic-memory
@@ -100,7 +100,9 @@ The supervisor only **reads** enclosing cgroup limits that a container runtime, 
 scheduler, or administrator already created. It does not create a cgroup, move a CLI into one, or
 require a wrapper command. That is why a normal `claude` or `codex` launch is still discovered, while
 a byte-exact cgroup allocation remains an optional external boundary rather than this product's
-default actuator.
+default actuator. The one write is in WSL: when the Windows host asks for memory back, Calando writes
+`memory.reclaim` with `swappiness=0` to the highest cgroup its own user may write, which drops only
+clean file cache and never process memory.
 
 The supervisor does **not** allocate RAM to a process. It calculates a stopping distance rather
 than reserving a fixed percentage:
@@ -115,6 +117,9 @@ automatic reserve     = min(minimum breathing room
 new-fan-out floor     = min(automatic reserve + one minimum breathing/work block,
                             30% of detected capacity)
 ```
+
+On Windows the physical terms drop out: the burn rate, reserve, and floors are measured against
+reachable commit, because a Windows RAM shortage pages and slows work rather than failing it.
 
 Physical headroom already contains tracked CLI allocations, so the two rates are deliberately
 combined with `max`, not added and counted twice. A trajectory needs at least three samples, one

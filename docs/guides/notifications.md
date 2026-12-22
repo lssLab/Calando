@@ -94,8 +94,10 @@ mentioned only as a count and their total agent memory, never by name, path, or 
 Notices cover **real protective actions only**. Utilization color changes and unconfirmed leak
 observations stay in `calando status` and the incident ledger.
 
-- One `active` notice when braking, a hold that actually deferred work, a live logical restriction, a
-  paused process, or lead probation first becomes active
+- One `active` notice when a hold or drain that actually deferred an agent's work, a live logical
+  restriction, a paused process, or lead probation first becomes active. A drain that touches no
+  agent, such as Windows near its commit limit while no agent asks to start work, is the operating
+  system's to manage and sends nothing
 - One final `recovered` after all those conditions stay clear for the stability window, or
   `ended-with-loss` when a paused worker disappeared before it was resumed
 - Process pause and resume notices on the exact terminal

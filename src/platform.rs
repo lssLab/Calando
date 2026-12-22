@@ -689,6 +689,135 @@ fn linux_cgroup_memory(
     None
 }
 
+/// Clean file cache a Linux kernel kept for this user, and what one return request released.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CacheReturn {
+    pub cgroup: String,
+    pub reclaimable_mb: u64,
+    pub requested_mb: u64,
+    pub returned_mb: u64,
+}
+
+/// Cache left in place after a return, so files in active use stay warm.
+#[cfg(target_os = "linux")]
+const CACHE_KEPT_MB: u64 = 256;
+
+#[cfg(any(target_os = "linux", test))]
+fn memory_stat_field(stat: &str, key: &str) -> u64 {
+    stat.lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(' ')?;
+            (name == key).then(|| value.trim().parse().ok())?
+        })
+        .unwrap_or(0)
+}
+
+/// File pages that are clean and not tmpfs: the only pages a `swappiness=0` reclaim may drop.
+#[cfg(any(target_os = "linux", test))]
+fn reclaimable_file_mb(stat: &str) -> u64 {
+    let field = |key| memory_stat_field(stat, key);
+    field("file")
+        .saturating_sub(field("shmem"))
+        .saturating_sub(field("file_dirty"))
+        .saturating_sub(field("file_writeback"))
+        / (1024 * 1024)
+}
+
+/// The highest cgroup from the mount point down to `leaf` whose `memory.reclaim` this user may
+/// write. Under systemd that is the user manager's service, which systemd delegates to its user.
+#[cfg(any(target_os = "linux", test))]
+fn highest_writable_cgroup(
+    top: &Path,
+    leaf: &Path,
+    writable: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let mut directory = top.to_path_buf();
+    if writable(&directory.join("memory.reclaim")) {
+        return Some(directory);
+    }
+    for part in leaf.strip_prefix(top).ok()?.components() {
+        directory.push(part);
+        if writable(&directory.join("memory.reclaim")) {
+            return Some(directory);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn delegated_cgroup() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let memberships = fs::read_to_string("/proc/self/cgroup").ok()?;
+    let group = memberships
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))?
+        .trim()
+        .to_owned();
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let (root, mount_point) = mountinfo.lines().find_map(|line| {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        let separator = fields.iter().position(|value| *value == "-")?;
+        (fields.get(separator + 1) == Some(&"cgroup2"))
+            .then(|| Some((fields.get(3)?.to_string(), fields.get(4)?.to_string())))?
+    })?;
+    let leaf = cgroup_directory(&root, &mount_point, &group)?;
+    let top = PathBuf::from(unescape_mount_path(&mount_point));
+    highest_writable_cgroup(&top, &leaf, |path| {
+        std::ffi::CString::new(path.as_os_str().as_bytes()).is_ok_and(|path| {
+            // SAFETY: the path is NUL-terminated and only checked, never opened.
+            unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
+        })
+    })
+}
+
+/// Linux (WSL): return up to `target_mb` of clean file cache to the host. `memory.reclaim` with
+/// `swappiness=0` drops only file pages and slab, coldest first, so running processes keep
+/// every page they own and simply read dropped files from disk again; a WSL guest hands the
+/// freed pages back to Windows through free page reporting. Only this user's delegated cgroup
+/// is reachable without root. A kernel that rejects the `swappiness` argument returns an
+/// `InvalidInput` error, and no reclaim is attempted without it.
+#[cfg(target_os = "linux")]
+pub fn return_file_cache(target_mb: u64) -> io::Result<CacheReturn> {
+    use std::io::Write;
+    let cgroup = delegated_cgroup().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "no cgroup with a memory.reclaim this user may write",
+        )
+    })?;
+    let stat = || fs::read_to_string(cgroup.join("memory.stat"));
+    let before = reclaimable_file_mb(&stat()?);
+    let requested = target_mb.min(before.saturating_sub(CACHE_KEPT_MB));
+    let mut outcome = CacheReturn {
+        cgroup: cgroup.display().to_string(),
+        reclaimable_mb: before,
+        requested_mb: requested,
+        returned_mb: 0,
+    };
+    if requested < 32 {
+        return Ok(outcome);
+    }
+    let written = fs::OpenOptions::new()
+        .write(true)
+        .open(cgroup.join("memory.reclaim"))
+        .and_then(|mut file| file.write_all(format!("{requested}M swappiness=0").as_bytes()));
+    match written {
+        // EAGAIN: fewer pages than asked were reclaimable; what was dropped stays dropped.
+        Err(error) if error.raw_os_error() != Some(libc::EAGAIN) => return Err(error),
+        _ => {}
+    }
+    outcome.returned_mb = before.saturating_sub(reclaimable_file_mb(&stat()?));
+    Ok(outcome)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn return_file_cache(_target_mb: u64) -> io::Result<CacheReturn> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "returning file cache is Linux-only",
+    ))
+}
+
 fn parse_vm_stat(output: &str) -> BTreeMap<String, u64> {
     output
         .lines()
@@ -1523,6 +1652,29 @@ mod windows_native {
         pub fn Thread32First(snapshot: Handle, entry: *mut ThreadEntry32) -> i32;
         pub fn Thread32Next(snapshot: Handle, entry: *mut ThreadEntry32) -> i32;
         pub fn OpenThread(access: u32, inherit: i32, thread_id: u32) -> Handle;
+        pub fn GetDiskFreeSpaceExW(
+            directory: *const u16,
+            free_to_caller: *mut u64,
+            total: *mut u64,
+            total_free: *mut u64,
+        ) -> i32;
+    }
+
+    /// `HKEY_LOCAL_MACHINE`: `(HKEY)(ULONG_PTR)(LONG)0x80000002`, sign-extended on 64-bit.
+    pub const HKEY_LOCAL_MACHINE: isize = -2_147_483_646;
+    pub const RRF_RT_REG_MULTI_SZ: u32 = 0x0000_0020;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        pub fn RegGetValueW(
+            key: isize,
+            sub_key: *const u16,
+            value: *const u16,
+            flags: u32,
+            value_type: *mut u32,
+            data: *mut c_void,
+            data_bytes: *mut u32,
+        ) -> i32;
     }
 
     #[link(name = "psapi")]
@@ -1575,12 +1727,18 @@ fn windows_native_pressure() -> NativePressure {
         // SAFETY: info is a valid writable structure and size matches its layout.
         if unsafe { GetPerformanceInfo(&mut info, info.cb) } != 0 {
             sensor_success("pressure");
+            let megabytes =
+                |pages: usize| (pages as u64).saturating_mul(info.page_size as u64) / (1024 * 1024);
+            // The commit limit is physical memory plus the page files' current sizes.
+            let physical_mb = megabytes(info.physical_total);
+            let page_files_mb = megabytes(info.commit_limit).saturating_sub(physical_mb);
             return NativePressure {
                 commit_remaining_mb: Some(windows_commit_remaining_mb(
                     info.commit_limit,
                     info.commit_total,
                     info.page_size,
                 )),
+                commit_growth_room_mb: windows_page_file_growth_room_mb(page_files_mb, physical_mb),
                 ..NativePressure::default()
             };
         }
@@ -1596,6 +1754,166 @@ fn windows_native_pressure() -> NativePressure {
 #[cfg(any(windows, test))]
 fn windows_commit_remaining_mb(limit: usize, total: usize, page_size: usize) -> u64 {
     (limit.saturating_sub(total) * page_size / (1024 * 1024)) as u64
+}
+
+/// One `Memory Management\PagingFiles` entry: `?:\pagefile.sys` (system-managed wherever a page
+/// file exists), `C:\pagefile.sys 0 0` (system-managed on C:) or `C:\pagefile.sys <min> <max>`
+/// in MB.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PageFileSetting {
+    drive: Option<char>,
+    maximum_mb: Option<u64>,
+}
+
+#[cfg(any(windows, test))]
+fn parse_paging_files(entries: &[String]) -> Vec<PageFileSetting> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let mut fields = entry.split_whitespace();
+            let mut path = fields.next()?.chars();
+            let drive = path.next()?;
+            if path.next() != Some(':') {
+                return None;
+            }
+            let sizes: Vec<u64> = fields.filter_map(|value| value.parse().ok()).collect();
+            Some(PageFileSetting {
+                drive: (drive != '?').then(|| drive.to_ascii_uppercase()),
+                // `0 0` or no sizes means system-managed.
+                maximum_mb: match sizes.as_slice() {
+                    [_, maximum] if *maximum > 0 => Some(*maximum),
+                    _ => None,
+                },
+            })
+        })
+        .collect()
+}
+
+/// Drives of the page files in use, from `ExistingPageFiles` (`\??\C:\pagefile.sys`).
+#[cfg(any(windows, test))]
+fn existing_page_file_drives(entries: &[String]) -> Vec<char> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let mut path = entry.trim().trim_start_matches(r"\??\").chars();
+            let drive = path.next()?;
+            (drive.is_ascii_alphabetic() && path.next() == Some(':'))
+                .then(|| drive.to_ascii_uppercase())
+        })
+        .collect()
+}
+
+/// How far the commit limit can still rise before allocations fail. A system-managed page file
+/// grows up to max(3 x RAM, 4 GiB), capped at one eighth of its volume (Microsoft: "How to
+/// determine the appropriate page file size for 64-bit versions of Windows"); growth never takes
+/// the last GiB of free space. With several page files the size of each is not known here, so
+/// no growth is counted and the current limit stays the wall.
+#[cfg(any(windows, test))]
+fn page_file_growth_room_mb(
+    settings: &[PageFileSetting],
+    existing: &[char],
+    page_files_mb: u64,
+    physical_mb: u64,
+    volume_mb: impl Fn(char) -> Option<(u64, u64)>,
+) -> Option<u64> {
+    const FREE_SPACE_KEPT_MB: u64 = 1024;
+    let files: Vec<(char, Option<u64>)> = if settings.iter().any(|setting| setting.drive.is_none())
+    {
+        existing.iter().map(|drive| (*drive, None)).collect()
+    } else {
+        settings
+            .iter()
+            .filter_map(|setting| Some((setting.drive?, setting.maximum_mb)))
+            .collect()
+    };
+    let [(drive, maximum_mb)] = files.as_slice() else {
+        return Some(0);
+    };
+    let (total_mb, free_mb) = volume_mb(*drive)?;
+    let maximum_mb =
+        maximum_mb.unwrap_or_else(|| physical_mb.saturating_mul(3).max(4096).min(total_mb / 8));
+    Some(
+        maximum_mb
+            .saturating_sub(page_files_mb)
+            .min(free_mb.saturating_sub(FREE_SPACE_KEPT_MB)),
+    )
+}
+
+#[cfg(windows)]
+fn windows_memory_management_strings(value: &str) -> Option<Vec<String>> {
+    use windows_native::*;
+    let key: Vec<u16> = r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management"
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let name: Vec<u16> = value.encode_utf16().chain([0]).collect();
+    let mut bytes = 0_u32;
+    // SAFETY: both names are NUL-terminated; a null data pointer asks only for the size.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_MULTI_SZ,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut bytes,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let mut buffer = vec![0_u16; (bytes as usize).div_ceil(2) + 2];
+    let mut bytes = (buffer.len() * 2) as u32;
+    // SAFETY: the buffer provides `bytes` writable bytes.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_MULTI_SZ,
+            std::ptr::null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let used = (bytes as usize / 2).min(buffer.len());
+    Some(
+        buffer[..used]
+            .split(|unit| *unit == 0)
+            .filter(|part| !part.is_empty())
+            .map(String::from_utf16_lossy)
+            .collect(),
+    )
+}
+
+#[cfg(windows)]
+fn windows_volume_mb(drive: char) -> Option<(u64, u64)> {
+    use windows_native::*;
+    let root: Vec<u16> = format!("{drive}:\\").encode_utf16().chain([0]).collect();
+    let (mut caller, mut total, mut free) = (0_u64, 0_u64, 0_u64);
+    // SAFETY: the root path is NUL-terminated and all three outputs are valid.
+    let read = unsafe { GetDiskFreeSpaceExW(root.as_ptr(), &mut caller, &mut total, &mut free) };
+    (read != 0).then_some((total / (1024 * 1024), free / (1024 * 1024)))
+}
+
+#[cfg(windows)]
+fn windows_page_file_growth_room_mb(page_files_mb: u64, physical_mb: u64) -> Option<u64> {
+    let settings = parse_paging_files(&windows_memory_management_strings("PagingFiles")?);
+    let existing = existing_page_file_drives(
+        &windows_memory_management_strings("ExistingPageFiles").unwrap_or_default(),
+    );
+    page_file_growth_room_mb(
+        &settings,
+        &existing,
+        page_files_mb,
+        physical_mb,
+        windows_volume_mb,
+    )
 }
 
 fn windows_process_alive(pid: u32) -> bool {
@@ -2033,6 +2351,100 @@ mod tests {
         if let Err(payload) = result {
             std::panic::resume_unwind(payload);
         }
+    }
+
+    #[test]
+    fn file_cache_return_reaches_only_clean_cache_in_the_highest_writable_cgroup() {
+        let stat = "anon 300000000\nfile 3221225472\nshmem 1073741824\nfile_dirty 104857600\nfile_writeback 0\n";
+        assert_eq!(reclaimable_file_mb(stat), 1948);
+        assert_eq!(memory_stat_field(stat, "anon"), 300_000_000);
+        assert_eq!(memory_stat_field(stat, "missing"), 0);
+        let top = Path::new("/sys/fs/cgroup");
+        let leaf =
+            top.join("user.slice/user-1000.slice/user@1000.service/app.slice/calando.service");
+        let delegated = |path: &Path| {
+            path.starts_with(top.join("user.slice/user-1000.slice/user@1000.service"))
+        };
+        assert_eq!(
+            highest_writable_cgroup(top, &leaf, delegated),
+            Some(top.join("user.slice/user-1000.slice/user@1000.service"))
+        );
+        assert_eq!(highest_writable_cgroup(top, &leaf, |_| false), None);
+        assert_eq!(
+            highest_writable_cgroup(top, &leaf, |_| true),
+            Some(top.to_path_buf())
+        );
+        assert_eq!(
+            highest_writable_cgroup(top, Path::new("/elsewhere"), |_| false),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reads_page_file_growth_room_from_the_live_system() {
+        let pressure = windows_native_pressure();
+        assert!(pressure.commit_remaining_mb.is_some());
+        assert!(
+            pressure.commit_growth_room_mb.is_some(),
+            "page file settings or their volume could not be read"
+        );
+        assert!(pressure.commit_reachable_mb() >= pressure.commit_remaining_mb);
+    }
+
+    #[test]
+    fn page_file_growth_room_follows_the_system_managed_limit_and_free_space() {
+        let automatic = parse_paging_files(&[r"?:\pagefile.sys".to_owned()]);
+        let existing = existing_page_file_drives(&[r"\??\C:\pagefile.sys".to_owned()]);
+        assert_eq!(existing, vec!['C']);
+        // 16 GiB of RAM on a 238,000 MB volume: one eighth of the volume (29,750 MB) caps the file.
+        let volume = |drive: char| (drive == 'C').then_some((238_000, 40_000));
+        assert_eq!(
+            page_file_growth_room_mb(&automatic, &existing, 10_240, 16_384, volume),
+            Some(19_510)
+        );
+        // Free space bounds the growth, keeping the last GiB.
+        let tight = |_: char| Some((238_000, 5_000));
+        assert_eq!(
+            page_file_growth_room_mb(&automatic, &existing, 10_240, 16_384, tight),
+            Some(3_976)
+        );
+        // A fixed maximum is respected; `0 0` is system-managed on that drive.
+        let fixed = parse_paging_files(&[r"C:\pagefile.sys 4096 12288".to_owned()]);
+        assert_eq!(
+            page_file_growth_room_mb(&fixed, &existing, 10_240, 16_384, volume),
+            Some(2_048)
+        );
+        let managed = parse_paging_files(&[r"c:\pagefile.sys 0 0".to_owned()]);
+        assert_eq!(
+            managed,
+            vec![PageFileSetting {
+                drive: Some('C'),
+                maximum_mb: None
+            }]
+        );
+        assert_eq!(
+            page_file_growth_room_mb(&managed, &[], 10_240, 16_384, volume),
+            Some(19_510)
+        );
+        // No page file, or several whose sizes are unknown here: no growth is counted.
+        assert_eq!(
+            page_file_growth_room_mb(&[], &[], 0, 16_384, volume),
+            Some(0)
+        );
+        let two = parse_paging_files(&[
+            r"C:\pagefile.sys 0 0".to_owned(),
+            r"D:\pagefile.sys 0 0".to_owned(),
+        ]);
+        assert_eq!(
+            page_file_growth_room_mb(&two, &[], 10_240, 16_384, volume),
+            Some(0)
+        );
+        // An unreadable volume leaves the room unknown.
+        assert_eq!(
+            page_file_growth_room_mb(&automatic, &existing, 10_240, 16_384, |_| None),
+            None
+        );
     }
 
     #[test]

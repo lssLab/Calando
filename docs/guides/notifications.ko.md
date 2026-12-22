@@ -91,8 +91,9 @@ Action: New heavy work is on hold. Running work continues.
 
 ## 이 알림이 오는 순간들
 
-- `DRAIN`, 실제로 작업을 미룬 `HOLD`, 논리 제한, managed 정지 PID, lead probation 중 하나가 처음
-  활성화될 때 `pressure-episode / active` 1회
+- 실제로 에이전트의 작업을 미룬 `HOLD`·`DRAIN`, 논리 제한, managed 정지 PID, lead probation 중 하나가 처음
+  활성화될 때 `pressure-episode / active` 1회. 에이전트에 닿지 않은 `DRAIN`은 운영체제가 관리할 몫이라 알리지
+  않습니다. 새 작업을 시작하려는 에이전트가 없는데 Windows가 커밋 한도 가까이 간 경우가 그렇습니다.
 - 위 조건이 admission 안정 확인 시간 동안 모두 해소된 상태로 유지될 때 `recovered`, 확인된 재개 전에 정지 worker가 사라졌다면
   `ended-with-loss` 1회
 - exact-PID pause/resume의 정확한 터미널 안전 고지

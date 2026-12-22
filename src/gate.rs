@@ -67,45 +67,45 @@ fn level_json(level: Level) -> Value {
     serde_json::to_value(level).expect("level serializes")
 }
 
-/// A WSL guest can often reuse resident pages during ordinary host pressure.
-/// Never discount an imminent host collapse, ambiguous VM ownership or an
-/// incomplete sample. The daemon and hooks use the same decision.
+pub(crate) fn is_windows_peer(peer: &Value) -> bool {
+    peer.get("platform").and_then(Value::as_str).map_or_else(
+        || {
+            peer.get("instance")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id.starts_with("windows-"))
+        },
+        |name| name == "windows",
+    )
+}
+
+/// Whether a Windows host is seconds from its commit limit. Hosts from 0.3.11 publish
+/// `commit_reachable_mb` and declare imminence from commit alone. Older hosts also declared it
+/// when RAM ran short, which Windows only pages through, so for them the commit figures they
+/// publish must confirm it.
+fn host_commit_collapse(peer: &Value) -> bool {
+    if peer.get("collapse_imminent").and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    if peer.get("commit_reachable_mb").is_some() {
+        return true;
+    }
+    let number = |key: &str| peer.get(key).and_then(Value::as_f64);
+    let reserve = number("automatic_reserve_mb").unwrap_or(256.0);
+    number("commit_remaining_mb").is_some_and(|remaining| remaining <= reserve)
+        || number("commit_time_to_exhaustion_s")
+            .zip(number("reaction_s"))
+            .is_some_and(|(time, reaction)| time <= reaction)
+}
+
+/// The WSL guest and its Windows host each brake their own work. Host pressure reaches WSL work
+/// only seconds before the host's commit limit. Before that the host restrains its own agents
+/// and asks the guest to return clean file cache, and a RAM shortage alone is paging that
+/// Windows manages. The daemon and hooks use the same decision.
 pub fn admission_peers(local: &Value, mut peers: Vec<Value>) -> Vec<Value> {
     if local.get("platform").and_then(Value::as_str) != Some("wsl") {
         return peers;
     }
-    let is_windows = |peer: &Value| {
-        peer.get("platform").and_then(Value::as_str).map_or_else(
-            || {
-                peer.get("instance")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| id.starts_with("windows-"))
-            },
-            |name| name == "windows",
-        )
-    };
-    let mut hosts = peers.iter().filter(|v| is_windows(v));
-    let Some(host) = hosts.next() else {
-        return peers;
-    };
-    if hosts.next().is_some()
-        || host.get("collapse_imminent").and_then(Value::as_bool) == Some(true)
-    {
-        return peers;
-    }
-    let number = |key: &str| local.get(key).and_then(Value::as_f64);
-    if let (Some(held), Some(capacity), Some(available)) = (
-        host.get("vm_held_mb").and_then(Value::as_f64),
-        number("memory_capacity_mb"),
-        number("mem_available_mb"),
-    ) && capacity > 0.0
-        && (0.0..=capacity).contains(&available)
-        && held.min(capacity) - (capacity - available)
-            >= number("new_fanout_floor_mb").unwrap_or(512.0).max(0.0)
-                + number("expected_burst_mb").unwrap_or(0.0).max(0.0)
-    {
-        peers.retain(|peer| !is_windows(peer));
-    }
+    peers.retain(|peer| !is_windows_peer(peer) || host_commit_collapse(peer));
     peers
 }
 
@@ -2374,8 +2374,8 @@ mod tests {
             "admission_attribution":"external", "admission_cli_hard_cap_mb":4096,
             "admission_cli_memory_used_mb":4200, "admission_cli_hard_cap_status":"exceeded"
         });
-        // 2026-11-18: Windows RED with 1.1 GB free held WSL work although the WSL VM already
-        // held 8.6 GB and used 2.3 GB. Hooks apply the same WSL rule as the daemon.
+        // A Windows host short of its commit wall never holds WSL work, whatever its RAM, its
+        // number or the VM's size. Hooks apply the same WSL rule as the daemon.
         let wsl = json!({
             "level":"GREEN", "action":"allow", "local_admission_level":"GREEN",
             "platform":"wsl", "memory_capacity_mb":9945, "mem_available_mb":7630,
@@ -2384,27 +2384,34 @@ mod tests {
         let windows_red = json!({
             "level":"RED", "action":"drain", "instance":"windows-host", "platform":"windows",
             "mem_available_mb":1098, "memory_capacity_mb":16108, "vm_held_mb":8607,
-            "ts": crate::platform::now_epoch()
+            "commit_reachable_mb":14000, "ts": crate::platform::now_epoch()
         });
         let roomy = effective_admission_state(&wsl, Some(vec![windows_red.clone()]));
         assert_eq!(roomy["admission_level"], "GREEN");
+        for held in [2500, 16384] {
+            let mut host = windows_red.clone();
+            host["vm_held_mb"] = json!(held);
+            assert!(admission_peers(&wsl, vec![host]).is_empty());
+        }
+        assert!(admission_peers(&wsl, vec![windows_red.clone(), windows_red.clone()]).is_empty());
+        // Seconds from the commit wall, the guest's new work waits too.
         let mut imminent = windows_red.clone();
         imminent["collapse_imminent"] = json!(true);
+        imminent["commit_reachable_mb"] = json!(180);
         let limited = effective_admission_state(&wsl, Some(vec![imminent]));
         assert_eq!(limited["admission_level"], "RED");
-        let mut scarce = wsl.clone();
-        scarce["mem_available_mb"] = json!(200);
-        let mut oversized = windows_red.clone();
-        oversized["vm_held_mb"] = json!(16384);
-        assert_eq!(admission_peers(&scarce, vec![oversized]).len(), 1);
-        assert_eq!(
-            admission_peers(&wsl, vec![windows_red.clone(), windows_red.clone()]).len(),
-            2
-        );
-        let mut full = windows_red;
-        full["vm_held_mb"] = json!(2500);
-        let growing = effective_admission_state(&wsl, Some(vec![full]));
-        assert_ne!(growing["admission_level"], "GREEN");
+        // An older host also declared imminence from RAM alone; its commit figures decide.
+        let mut older = windows_red.clone();
+        older.as_object_mut().unwrap().remove("commit_reachable_mb");
+        older["collapse_imminent"] = json!(true);
+        older["commit_remaining_mb"] = json!(9000);
+        older["automatic_reserve_mb"] = json!(256.0);
+        assert!(admission_peers(&wsl, vec![older.clone()]).is_empty());
+        older["commit_remaining_mb"] = json!(200);
+        assert_eq!(admission_peers(&wsl, vec![older]).len(), 1);
+        // Other peers are untouched.
+        let linux_peer = json!({"level":"ORANGE", "action":"hold", "instance":"linux-vm"});
+        assert_eq!(admission_peers(&wsl, vec![linux_peer]).len(), 1);
 
         let effective = effective_admission_state(&cached, Some(Vec::new()));
         assert_eq!(effective["local_admission_level"], "GREEN");

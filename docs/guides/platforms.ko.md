@@ -36,7 +36,8 @@ Codex App 창과 실행 엔진은 서로 다른 운영체제 환경에서 실행
   Windows 네이티브 Calando가 필요하지 않으므로 Smart App Control도 바꿀 필요가 없습니다.
 - 그 WSL 인스턴스는 Windows App 화면 프로세스나 Windows에서 따로 실행한 Claude Code·Codex CLI를
   측정하거나 멈출 수 없습니다. Windows 프로세스까지 보호하려면 Windows에도 설치합니다. 그러면
-  Windows와 WSL은 federation으로 새 작업 판단을 공유하되 PID 제어는 각 환경 안에서만 합니다.
+  각자 자기 에이전트를 완충하고 PID 제어는 각 환경 안에서만 합니다. WSL은 Windows 호스트가 몇 초 안에
+  커밋 한도에 닿을 때만 Windows의 판단을 따릅니다.
 - Windows 또는 macOS 네이티브 App Server는 해당 운영체제의 Calando를 사용합니다. Linux,
   다른 WSL 배포판, 가상 머신이나 PID 격리 컨테이너에서 실제 App Server가 실행되면 그 환경 안의
   Calando를 사용합니다. 요청한 창이나 client가 다른 곳에 있어도 같은 원칙입니다.
@@ -52,7 +53,9 @@ cross-environment admission만 사용할 수 없습니다.
 
 Federation reader는 peer의 OS 이름을 Windows/WSL 쌍으로 제한하지 않습니다. 같은 host-local 메모리
 경계에 게시된 Windows, WSL, Linux, macOS instance를 동일한 snapshot 계약으로 읽고, 최근 10초의 가장
-엄격한 신규 작업 판단만 적용합니다. Windows/WSL은 자동으로 같은 경로를 찾는 특례일 뿐입니다.
+엄격한 신규 작업 판단만 적용합니다. 예외는 WSL과 그 Windows 호스트 하나입니다. WSL은 호스트가 몇 초 안에
+커밋 한도에 닿을 때만 호스트의 판단을 따르고, 그 전에는 호스트가 WSL에 깨끗한 파일 캐시를 돌려 달라고
+요청합니다 (작동 원리 문서 참고). 그 밖에 Windows/WSL은 자동으로 같은 경로를 찾는 특례일 뿐입니다.
 macOS·Linux host, 동적 VM, container와 중첩 환경은 위 표처럼 해당 경계의 공유 폴더를 지정합니다.
 복제한 guest나 container의 hostname이 같으면 `MEMORY_SUPERVISOR_INSTANCE`를 서로 다른 값으로
 지정합니다.
@@ -168,7 +171,7 @@ cgroup 계약 테스트는 이 경로를 다루지만 실제 VPS에서 유료 �
 | --- | --- | --- |
 | Linux / WSL | `/proc/meminfo`와 모든 상위 cgroup v1/v2 상한 중 작은 값 | 운영체제의 메모리 부족 신호(PSI, 메모리 회수, swap, 메모리 부족 종료 기록), `/proc/<pid>`, 시작 시각, 터미널 정체성 |
 | macOS | `sysctl hw.memsize`, `vm_stat`의 free/inactive/purgeable page | 제공되는 경우 kernel pressure level, 항상 쓰는 `vm_stat` pageout/compression 추세, `ps` 시작 시각과 TTY |
-| Windows | `GlobalMemoryStatusEx` physical memory | `GetPerformanceInfo` commit 여유, cached CIM 목록, 생성 identity, console/ConPTY 증거 |
+| Windows | `GlobalMemoryStatusEx` physical memory | `GetPerformanceInfo` commit 여유와 페이지 파일이 더 커질 수 있는 몫(레지스트리 `PagingFiles`, `GetDiskFreeSpaceExW`), cached CIM 목록, 생성 identity, console/ConPTY 증거 |
 
 Linux는 unlimited leaf만 믿지 않고 모든 cgroup ancestor를 확인합니다. macOS에서 pressure-level
 sysctl을 읽지 못하면 `vm_stat` counter는 보존하되 native pressure를 unknown/low-confidence로 표시하고

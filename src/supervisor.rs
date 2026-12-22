@@ -28,10 +28,10 @@ use crate::events::{
 use crate::integration::{CodexHookSurface, audit_codex_app_hooks, update_codex_app_hooks};
 use crate::notify::spawn_dispatcher;
 use crate::platform::{
-    admission_level_for_peer, admission_level_for_state, federation_dir, fresh_federated_states,
-    list_processes, memory_snapshot, merge_federated_incidents, native_pressure, platform_name,
-    process_by_pid, process_state, resume_process, sensor_health, suspend_process,
-    terminate_process,
+    CacheReturn, admission_level_for_peer, admission_level_for_state, federation_dir,
+    fresh_federated_states, list_processes, memory_snapshot, merge_federated_incidents,
+    native_pressure, platform_name, process_by_pid, process_state, resume_process,
+    return_file_cache, sensor_health, suspend_process, terminate_process,
 };
 use crate::policy::{
     Action, Assessment, HistorySample, Level, ProcessInfo, ResolvedPolicy, TrackedProcess,
@@ -616,12 +616,48 @@ pub struct Supervisor {
     logical_recovery_since: Option<f64>,
     pressure_episode_clear_since: Option<f64>,
     vm_held_mb: Option<u64>,
+    host_cache_return: HostCacheReturn,
     /// Peers seen fresh since this daemon started. Only these can go stale: a peer that has
     /// not come up yet (Windows boots before WSL starts) is not a failure.
     peers_fresh_this_run: BTreeSet<String>,
     topology: &'static str,
     codex_app_snapshot: CodexAppSnapshot,
     last_codex_app_hook_sync_at: f64,
+}
+
+/// WSL: progress on the Windows host's latest request for clean file cache.
+#[derive(Debug, Clone, Default)]
+struct HostCacheReturn {
+    request_id: String,
+    requested_mb: u64,
+    returned_mb: u64,
+    checked_at: f64,
+    finished: bool,
+    error: Option<String>,
+    /// Set once the kernel or the cgroup refuses a file-only return; nothing else is tried.
+    unsupported: Option<String>,
+}
+
+/// The largest single return, and the spacing between returns, so a request never turns into
+/// one long burst of disk rereads.
+const CACHE_RETURN_STEP_MB: u64 = 512;
+const CACHE_RETURN_INTERVAL_S: f64 = 2.0;
+
+/// The Windows host's current request, from the fresh federation states.
+fn host_cache_request(peers: &[Value]) -> Option<(String, u64)> {
+    peers
+        .iter()
+        .filter(|peer| crate::gate::is_windows_peer(peer))
+        .filter_map(|peer| {
+            let request = peer.get("wsl_cache_request")?;
+            let id = request.get("id")?.as_str()?;
+            let instance = peer
+                .get("instance")
+                .and_then(Value::as_str)
+                .unwrap_or("windows");
+            Some((format!("{instance}:{id}"), request.get("mb")?.as_u64()?))
+        })
+        .max_by_key(|(_, mb)| *mb)
 }
 
 impl Supervisor {
@@ -715,6 +751,7 @@ impl Supervisor {
             logical_recovery_since: None,
             pressure_episode_clear_since: None,
             vm_held_mb: None,
+            host_cache_return: HostCacheReturn::default(),
             peers_fresh_this_run: BTreeSet::new(),
             topology: crate::topology::detect().name(),
             codex_app_snapshot: CodexAppSnapshot::default(),
@@ -1347,9 +1384,11 @@ impl Supervisor {
             || !self.ledger.stopped.is_empty()
             || self.ledger.probation.is_some();
         let previous_started_at = self.ledger.pressure_episode_started_at;
-        // HOLD alone restricts nothing until a gate actually defers work, so it opens an episode
-        // only then; once open, HOLD keeps it open so per-session deferrals stay one alert pair.
-        let hold_deferred_work = assessment.action == Action::Hold
+        // Calando acts only on agent sessions. HOLD or DRAIN restricts nothing until a gate
+        // actually defers an agent's work, so either opens an episode only then; with no agent
+        // affected the pressure is the operating system's to manage and nobody is alerted. Once
+        // open, HOLD keeps it open so per-session deferrals stay one alert pair.
+        let deferred_work = assessment.action >= Action::Hold
             && self.ledger.notification_events.iter().any(|event| {
                 event.get("cause").and_then(Value::as_str) == Some("memory-admission")
                     && event
@@ -1357,9 +1396,8 @@ impl Supervisor {
                         .and_then(Value::as_f64)
                         .is_some_and(|created_at| created_at >= self.ledger.action_since)
             });
-        let engaged = assessment.action == Action::Drain
-            || containment
-            || hold_deferred_work
+        let engaged = containment
+            || deferred_work
             || (previous_started_at.is_some() && assessment.action >= Action::Hold);
         // Recovery is announced only after the clear state survives a settle window; a boundary
         // oscillation inside it stays one episode, not an alert pair.
@@ -1924,11 +1962,8 @@ impl Supervisor {
             .iter()
             .map(|process| process.slope_mb_s.max(0.0))
             .sum();
-        let physical_or_commit = assessment
-            .commit_remaining_mb
-            .map(|value| value.min(assessment.mem_available_mb) as f64)
-            .unwrap_or(assessment.mem_available_mb as f64);
-        let usable_headroom = (physical_or_commit - assessment.automatic_reserve_mb).max(0.0);
+        let usable_headroom =
+            (assessment.braking_headroom_mb() as f64 - assessment.automatic_reserve_mb).max(0.0);
         let mut leaks = Vec::new();
         for index in 0..tracked.len() {
             let process_pid = tracked[index].pid;
@@ -3308,7 +3343,8 @@ impl Supervisor {
             "observation_window_s": if reason == "runaway-memory" { Some(self.leak_window_s) } else { None },
             "process_time_to_reserve_s": if reason == "runaway-memory" && candidate.slope_mb_s >= 1.0 {
                 Some(rounded(
-                    (assessment.mem_available_mb as f64 - assessment.automatic_reserve_mb).max(0.0)
+                    (assessment.braking_headroom_mb() as f64 - assessment.automatic_reserve_mb)
+                        .max(0.0)
                         / candidate.slope_mb_s,
                     1,
                 ))
@@ -4348,7 +4384,7 @@ impl Supervisor {
             return false;
         }
         let usable_headroom =
-            (assessment.mem_available_mb as f64 - assessment.automatic_reserve_mb).max(0.0);
+            (assessment.braking_headroom_mb() as f64 - assessment.automatic_reserve_mb).max(0.0);
         let process_tte = usable_headroom / process.slope_mb_s;
         let intervention_horizon = (self.leak_window_s * 4.0).max(assessment.reaction_s * 12.0);
         assessment.collapse_imminent
@@ -5164,7 +5200,7 @@ impl Supervisor {
         }
         let required = assessment.automatic_reserve_mb
             + value_f64(&candidate, "slope_mb_s").max(0.0) * assessment.reaction_s;
-        if (assessment.mem_available_mb as f64) < required {
+        if (assessment.braking_headroom_mb() as f64) < required {
             return;
         }
         let pid = value_u32(&candidate, "pid");
@@ -6049,7 +6085,7 @@ impl Supervisor {
             reclaim: Some(pressure.reclaim_total),
             swap: Some(pressure.swap_total),
             oom: Some(pressure.oom_total as f64),
-            commit_remaining: pressure.commit_remaining_mb.map(|value| value as f64),
+            commit_remaining: pressure.commit_reachable_mb().map(|value| value as f64),
         });
         let long_window = 120.0_f64.max(self.leak_window_s * 3.0);
         self.system_history
@@ -6152,6 +6188,8 @@ impl Supervisor {
                 ]),
             );
         }
+        phase("host-cache-return");
+        self.serve_host_cache_request(now);
         if health.errors.contains_key("processes") {
             phase("assess-degraded-state");
             let tracked = initial_tracked;
@@ -6217,6 +6255,128 @@ impl Supervisor {
             &leaks,
             &health,
         )
+    }
+
+    /// Windows: how much clean file cache to ask the WSL guest for. Asked when the host holds
+    /// new work and its own agents are not the cause, or when it drains. Returning guest cache
+    /// stops, pauses and kills nothing, so it comes before any guest agent is held.
+    fn wsl_cache_request(&self, assessment: &Assessment) -> Value {
+        let wanted = self.platform == "windows"
+            && self.vm_held_mb.is_some_and(|held| held > 0)
+            && (assessment.action == Action::Drain
+                || (assessment.action == Action::Hold && assessment.attribution != "agent"));
+        if !wanted {
+            return Value::Null;
+        }
+        let reachable = assessment
+            .commit_reachable_mb
+            .or(assessment.commit_remaining_mb)
+            .unwrap_or(0) as f64;
+        let shortfall = assessment.new_fanout_floor_mb + assessment.expected_burst_mb - reachable;
+        json!({
+            "id": format!("{:.3}", self.ledger.action_since),
+            "mb": (shortfall + 256.0).clamp(256.0, 2048.0).round() as u64,
+        })
+    }
+
+    /// WSL: answer the Windows host's request by returning clean file cache, which the guest
+    /// kernel hands back to Windows. Only a guest on a host-local channel answers, at most
+    /// `CACHE_RETURN_STEP_MB` every `CACHE_RETURN_INTERVAL_S`, never beyond what one request
+    /// asked for. Agents' own memory is never touched.
+    fn serve_host_cache_request(&mut self, now: f64) {
+        if self.platform != "wsl"
+            || self.topology != "wsl2"
+            || self.host_cache_return.unsupported.is_some()
+            || now - self.host_cache_return.checked_at < CACHE_RETURN_INTERVAL_S
+        {
+            return;
+        }
+        // The shared folder sits on the Windows drive; read it only at the return interval.
+        self.host_cache_return.checked_at = now;
+        if !crate::topology::channel_is_host_local(&federation_dir()) {
+            return;
+        }
+        let peers = fresh_federated_states(10.0);
+        self.serve_host_cache_request_with(&peers, return_file_cache);
+    }
+
+    fn serve_host_cache_request_with(
+        &mut self,
+        peers: &[Value],
+        return_cache: impl FnOnce(u64) -> io::Result<CacheReturn>,
+    ) {
+        let Some((id, mb)) = host_cache_request(peers) else {
+            return;
+        };
+        let progress = &mut self.host_cache_return;
+        if progress.request_id != id {
+            *progress = HostCacheReturn {
+                request_id: id,
+                checked_at: progress.checked_at,
+                unsupported: progress.unsupported.take(),
+                ..HostCacheReturn::default()
+            };
+        }
+        progress.requested_mb = mb;
+        if progress.finished || progress.returned_mb >= mb {
+            progress.finished = true;
+            return;
+        }
+        let step = (mb - progress.returned_mb).min(CACHE_RETURN_STEP_MB);
+        let line = match return_cache(step) {
+            Ok(outcome) => {
+                progress.returned_mb += outcome.returned_mb;
+                // Nothing left above the kept cache, or the kernel found nothing to drop.
+                progress.finished = outcome.requested_mb < 32 || outcome.returned_mb == 0;
+                format!(
+                    "WSL_CACHE_RETURN request={} asked={step}MB returned={}MB total={}/{}MB reclaimable={}MB cgroup={}",
+                    progress.request_id,
+                    outcome.returned_mb,
+                    progress.returned_mb,
+                    mb,
+                    outcome.reclaimable_mb,
+                    outcome.cgroup
+                )
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::InvalidInput
+                        | io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::Unsupported
+                        | io::ErrorKind::NotFound
+                ) =>
+            {
+                progress.unsupported = Some(error.to_string());
+                format!("WSL_CACHE_RETURN_UNSUPPORTED error={error}")
+            }
+            Err(error) => {
+                progress.finished = true;
+                progress.error = Some(error.to_string());
+                format!(
+                    "WSL_CACHE_RETURN_ERROR request={} error={error}",
+                    progress.request_id
+                )
+            }
+        };
+        log_event(&self.directory, &line);
+    }
+
+    fn host_cache_return_state(&self) -> Value {
+        let progress = &self.host_cache_return;
+        if self.platform != "wsl"
+            || (progress.request_id.is_empty() && progress.unsupported.is_none())
+        {
+            return Value::Null;
+        }
+        json!({
+            "request_id": progress.request_id,
+            "requested_mb": progress.requested_mb,
+            "returned_mb": progress.returned_mb,
+            "finished": progress.finished,
+            "error": progress.error,
+            "unsupported": progress.unsupported,
+        })
     }
 
     /// A surviving daemon is the one component positioned to say that a previously fresh
@@ -6439,6 +6599,14 @@ impl Supervisor {
             ("psi_full_avg10".to_owned(), json!(pressure.full_avg10)),
             ("platform".to_owned(), Value::String(self.platform.clone())),
             ("vm_held_mb".to_owned(), json!(self.vm_held_mb)),
+            (
+                "wsl_cache_request".to_owned(),
+                self.wsl_cache_request(assessment),
+            ),
+            (
+                "host_cache_return".to_owned(),
+                self.host_cache_return_state(),
+            ),
             ("topology".to_owned(), json!(self.topology)),
             ("instance".to_owned(), Value::String(self.instance.clone())),
             ("targets".to_owned(), json!(TARGETS)),
@@ -7664,21 +7832,28 @@ mod tests {
         let uncoupled = admission_snapshot(&local, Some(vec![cap_driven_peer]), 1.0);
         assert_eq!(uncoupled["admission_level"], "GREEN");
 
-        // WSL with room inside the VM Windows already gave it is not held by Windows pressure;
-        // once the VM would have to grow, it is.
+        // Windows pressure short of the host's commit wall does not hold WSL work, with or
+        // without room inside the VM; seconds from the wall it does.
         let mut wsl = local.clone();
         wsl["platform"] = json!("wsl");
         wsl["memory_capacity_mb"] = json!(9000);
         wsl["mem_available_mb"] = json!(7500);
         let windows_red = json!({
             "level":"RED", "action":"hold", "instance":"windows-host", "vm_held_mb":7000,
-            "mem_available_mb":500, "memory_capacity_mb":16000, "recent_incidents":[]
+            "mem_available_mb":500, "memory_capacity_mb":16000, "commit_reachable_mb":9000,
+            "recent_incidents":[]
         });
         let roomy = admission_snapshot(&wsl, Some(vec![windows_red.clone()]), 1.0);
         assert_eq!(roomy["admission_level"], "GREEN");
         wsl["mem_available_mb"] = json!(2200);
-        let full = admission_snapshot(&wsl, Some(vec![windows_red]), 1.0);
-        assert_eq!(full["admission_level"], "RED");
+        let full = admission_snapshot(&wsl, Some(vec![windows_red.clone()]), 1.0);
+        assert_eq!(full["admission_level"], "GREEN");
+        let mut wall = windows_red;
+        wall["action"] = json!("drain");
+        wall["collapse_imminent"] = json!(true);
+        wall["commit_reachable_mb"] = json!(150);
+        let imminent = admission_snapshot(&wsl, Some(vec![wall]), 1.0);
+        assert_eq!(imminent["admission_level"], "RED");
     }
 
     #[test]
@@ -8112,6 +8287,10 @@ mod tests {
             .max(allow.reaction_s * 2.0)
             .max(EPISODE_SETTLE_MIN_S);
         // The 2026-10-28 Windows trace: DRAIN and ALLOW alternated every few seconds near 500 MiB.
+        supervisor.ledger.action_since = 10.0;
+        supervisor.ledger.notification_events.push(json!({
+            "event_id":"deferred-1", "cause":"memory-admission", "created_at":10.0
+        }));
         let mut now = 10.0;
         for _ in 0..6 {
             supervisor.update_pressure_episode(&drain, now);
@@ -8126,6 +8305,139 @@ mod tests {
             .filter(event_should_notify)
             .collect();
         assert_eq!(notified.len(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn windows_asks_the_wsl_guest_for_cache_only_when_holding_for_others_or_draining() {
+        let root = temp_directory("wsl-cache-request");
+        let mut supervisor = Supervisor::new(Some(root.join("runtime.json")));
+        supervisor.platform = "windows".to_owned();
+        supervisor.vm_held_mb = Some(8000);
+        supervisor.ledger.action_since = 42.0;
+        let with_reach = |action, attribution, reachable| {
+            let mut assessment = assessment_for(action, attribution);
+            assessment.commit_reachable_mb = Some(reachable);
+            assessment.new_fanout_floor_mb = 1200.0;
+            assessment.expected_burst_mb = 600.0;
+            assessment
+        };
+        let request = supervisor.wsl_cache_request(&with_reach(Action::Hold, "external", 1000));
+        assert_eq!(request, json!({"id":"42.000", "mb":1056}));
+        // Its own agents are the cause: the host holds them first and asks nothing of the guest.
+        assert!(
+            supervisor
+                .wsl_cache_request(&with_reach(Action::Hold, "agent", 1000))
+                .is_null()
+        );
+        // Draining asks whatever the cause, between 256 MB and 2 GB.
+        let drain = supervisor.wsl_cache_request(&with_reach(Action::Drain, "agent", 9000));
+        assert_eq!(drain["mb"], 256);
+        let deep = supervisor.wsl_cache_request(&with_reach(Action::Drain, "external", 0));
+        assert_eq!(deep["mb"], 2048);
+        assert!(
+            supervisor
+                .wsl_cache_request(&with_reach(Action::Observe, "external", 100))
+                .is_null()
+        );
+        supervisor.vm_held_mb = None;
+        assert!(
+            supervisor
+                .wsl_cache_request(&with_reach(Action::Drain, "external", 0))
+                .is_null()
+        );
+        supervisor.platform = "wsl".to_owned();
+        supervisor.vm_held_mb = Some(8000);
+        assert!(
+            supervisor
+                .wsl_cache_request(&with_reach(Action::Drain, "external", 0))
+                .is_null()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn wsl_returns_cache_in_bounded_steps_up_to_what_the_host_asked() {
+        let root = temp_directory("wsl-cache-return");
+        let mut supervisor = Supervisor::new(Some(root.join("runtime.json")));
+        supervisor.platform = "wsl".to_owned();
+        let host = |id: &str, mb: u64| {
+            json!({
+                "instance":"windows-host", "platform":"windows",
+                "wsl_cache_request": {"id": id, "mb": mb}
+            })
+        };
+        let other = json!({
+            "instance":"linux-vm", "platform":"linux",
+            "wsl_cache_request": {"id":"1.000", "mb":2048}
+        });
+        assert_eq!(
+            host_cache_request(&[other.clone(), host("10.000", 1200)]),
+            Some(("windows-host:10.000".to_owned(), 1200))
+        );
+        assert_eq!(host_cache_request(std::slice::from_ref(&other)), None);
+
+        let returned = |requested_mb: u64, returned_mb: u64| {
+            move |step: u64| {
+                assert_eq!(step, requested_mb);
+                Ok(CacheReturn {
+                    cgroup: "/sys/fs/cgroup/test.slice".to_owned(),
+                    reclaimable_mb: 3000,
+                    requested_mb,
+                    returned_mb,
+                })
+            }
+        };
+        let peers = [host("10.000", 1200)];
+        supervisor.serve_host_cache_request_with(&peers, returned(512, 500));
+        supervisor.serve_host_cache_request_with(&peers, returned(512, 512));
+        supervisor.serve_host_cache_request_with(&peers, returned(188, 188));
+        assert_eq!(supervisor.host_cache_return.returned_mb, 1200);
+        // The request is met: nothing more is taken for it.
+        supervisor.serve_host_cache_request_with(&peers, |_| -> io::Result<CacheReturn> {
+            panic!("a met request takes nothing more")
+        });
+        let state = supervisor.host_cache_return_state();
+        assert_eq!(state["returned_mb"], 1200);
+        assert_eq!(state["finished"], true);
+
+        // A new request starts over; the kernel finding nothing ends it.
+        let peers = [host("30.000", 900)];
+        supervisor.serve_host_cache_request_with(&peers, returned(512, 0));
+        assert!(supervisor.host_cache_return.finished);
+        assert_eq!(supervisor.host_cache_return.returned_mb, 0);
+
+        // A kernel that rejects a file-only return is never asked again.
+        let peers = [host("40.000", 900)];
+        supervisor.serve_host_cache_request_with(&peers, |_| {
+            Err(io::Error::from(io::ErrorKind::InvalidInput))
+        });
+        assert!(supervisor.host_cache_return.unsupported.is_some());
+        let before = supervisor.host_cache_return.checked_at;
+        supervisor.serve_host_cache_request(50.0);
+        assert_eq!(supervisor.host_cache_return.checked_at, before);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn drain_that_touches_no_agent_sends_no_protection_alert() {
+        // A Windows host near its commit wall with no agent asking to start work: the OS is
+        // managing its own memory and Calando has nothing to protect, so nobody is alerted.
+        let root = temp_directory("drain-without-agents-no-alert");
+        let mut supervisor = Supervisor::new(Some(root.join("runtime.json")));
+        supervisor.ledger.action_since = 10.0;
+        let drain = assessment_for(Action::Drain, "external");
+        supervisor.update_pressure_episode(&drain, 10.0);
+        supervisor.update_pressure_episode(&drain, 20.0);
+        assert!(supervisor.ledger.pressure_episode_started_at.is_none());
+        assert!(pending_events(&root, &BTreeSet::new()).is_empty());
+
+        // Once a gate defers an agent's work, the episode opens.
+        supervisor.ledger.notification_events.push(json!({
+            "event_id":"deferred-1", "cause":"memory-admission", "created_at":21.0
+        }));
+        supervisor.update_pressure_episode(&drain, 22.0);
+        assert_eq!(supervisor.ledger.pressure_episode_started_at, Some(22.0));
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -9541,6 +9853,10 @@ mod tests {
         let root = temp_directory("episode-full-recovery");
         let mut supervisor = Supervisor::new(Some(root.join("runtime.json")));
         let danger = assessment_for(Action::Drain, "agent");
+        supervisor.ledger.action_since = 10.0;
+        supervisor.ledger.notification_events.push(json!({
+            "event_id":"deferred-1", "cause":"memory-admission", "created_at":10.0
+        }));
         supervisor.update_pressure_episode(&danger, 10.0);
         let (ledger, error) =
             RuntimeLedger::load(&root.join("runtime.json"), &supervisor.instance, 11.0);

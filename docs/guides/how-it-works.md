@@ -173,10 +173,26 @@ readings overlap. Do not add them. When Windows identifies the WSL VM, Calando
 shows its working set separately. Multiple distributions can share that VM.
 Calando shows one guest reading, preferring the local distribution in WSL.
 
-A guest may reuse resident pages during ordinary host pressure. If Windows
-reports imminent exhaustion, Calando keeps the host decision in the admission
-check even when the guest appears to have room. This does not force a cache
-flush or change VM settings.
+When RAM runs short, Windows trims working sets, compresses and pages. Work may
+slow, but nothing fails: allocations fail only when the commit charge reaches
+the commit limit, and a system-managed page file raises that limit as far as
+its disk allows. On Windows, Calando therefore holds or drains work only on
+**reachable commit**: the commit left under the current limit plus what the
+page file can still grow within the free disk space. While the page file has
+not yet grown and the charge sits near the current limit, only new work waits.
+Physical availability is shown but never holds work.
+
+The WSL guest and its Windows host each manage their own agents. Windows
+pressure enters WSL admission only when the host is seconds from its commit
+limit. Before that, Windows restrains its own agents first. When it holds new
+work and its own agents are not the cause, or once it drains, it asks the WSL
+guest to return file cache. Calando in WSL writes `memory.reclaim` with
+`swappiness=0` to its own user's cgroup, which drops only cold, clean file
+cache: at most 512 MB every 2 seconds, never more than the host asked for. The
+guest kernel hands the freed pages back to Windows. No process is paused or
+stopped and agent memory is not touched; a dropped file is simply read from
+disk again the next time. Without root this reaches the cache under the user's
+systemd manager. VM settings are not changed.
 
 ## How are terminals and agents controlled?
 
