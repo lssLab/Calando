@@ -133,8 +133,8 @@ hooks are connected automatically. It does not close a running AI program or int
 progress.
 
 > [!IMPORTANT]
-> The Windows executable is currently under review by [SignPath Foundation](https://signpath.org/),
-> so Smart App Control must remain **Off** on Windows 11 until the review is complete.
+> Smart App Control must remain **Off** on Windows 11 to use the Windows executable.
+> Its code signing through [SignPath Foundation](https://signpath.org/) will be applied for later.
 >
 > - **Windows 11:** turn Smart App Control **Off** before installation and leave it off while using the native build.
 > - **Windows 10:** Smart App Control is not available, so no SAC setting is required.

@@ -118,8 +118,8 @@ irm https://raw.githubusercontent.com/lssLab/Calando/main/bootstrap.ps1 | iex
 연결됩니다. 실행 중인 AI 프로그램이나 작업은 종료하지 않습니다.
 
 > [!IMPORTANT]
-> Windows용 실행 파일은 현재 [SignPath Foundation](https://signpath.org/)의 인증 심사가 진행 중이므로,
-> 완료될 때까지 Windows 11에서는 Smart App Control을 끄고 사용해야 합니다.
+> Windows 11에서는 Smart App Control을 끄고 사용해야 합니다.
+> Windows용 실행 파일의 [SignPath Foundation](https://signpath.org/) 인증은 추후 신청할 예정입니다.
 >
 > - **Windows 11:** Smart App Control을 `끔`으로 바꾼 뒤 설치하고, 사용하는 동안 꺼 둡니다.
 > - **Windows 10:** Smart App Control이 없으므로 별도 설정 없이 설치할 수 있습니다.
