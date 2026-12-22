@@ -419,9 +419,9 @@ irm https://raw.githubusercontent.com/lssLab/Calando/main/bootstrap.ps1 | iex
 연결됩니다. 실행 중인 AI 프로그램이나 작업은 종료하지 않습니다.
 
 > [!IMPORTANT]
-> Windows용 실행 파일은 현재 [SignPath Foundation](https://signpath.org/)의 인증 심사가 진행 중이므로,
-> 완료될 때까지 Windows 11에서는 Windows 네이티브 버전을 설치하고 사용하는 동안
+> Windows 11에서는 Windows 네이티브 버전을 설치하고 사용하는 동안
 > **Windows 보안 → 앱 및 브라우저 컨트롤 → Smart App Control을 `끔`**으로 두어야 합니다.
+> Windows용 실행 파일의 [SignPath Foundation](https://signpath.org/) 인증은 추후 신청할 예정입니다.
 
 | Windows 상태 | 네이티브 설치 가능 여부 |
 | --- | --- |

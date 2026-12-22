@@ -4,12 +4,11 @@
   <strong>English</strong> · <a href="windows-signing.ko.md">한국어</a>
 </p>
 
-The Windows executable is currently under open-source code-signing review by
-[SignPath Foundation](https://signpath.org/), so Smart App Control must remain off on Windows 11
-until the review is complete. The current preparation build does not carry an Authenticode
-signature. The installer verifies the SHA-256 checksum
-published with the release, but integrity verification does not replace the publisher signature
-expected by Windows.
+Smart App Control must remain off on Windows 11 to use the Windows executable. Open-source code
+signing through [SignPath Foundation](https://signpath.org/) will be applied for later. The current
+preparation build does not carry an Authenticode signature. The installer verifies the SHA-256
+checksum published with the release, but integrity verification does not replace the publisher
+signature expected by Windows.
 
 ## When this applies
 

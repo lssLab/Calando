@@ -4,8 +4,8 @@
   <a href="windows-signing.md">English</a> · <strong>한국어</strong>
 </p>
 
-Windows용 실행 파일은 현재 [SignPath Foundation](https://signpath.org/)의 오픈소스 코드 서명
-심사가 진행 중이므로, 완료될 때까지 Windows 11에서는 Smart App Control을 끄고 사용해야 합니다.
+Windows 11에서는 Smart App Control을 끄고 사용해야 합니다. Windows용 실행 파일의
+[SignPath Foundation](https://signpath.org/) 오픈소스 코드 서명은 추후 신청할 예정입니다.
 현재 준비 버전에는 Authenticode 코드 서명이 없습니다. 설치기는 release와 함께 게시된
 SHA-256 checksum을 먼저 검증하지만, 이 무결성 검사는 Windows가 요구하는 게시자 서명을 대신하지
 않습니다.

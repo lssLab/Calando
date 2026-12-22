@@ -486,9 +486,9 @@ Claude Code and Codex hooks are connected automatically. It does not close a
 running AI program or interrupt work in progress.
 
 > [!IMPORTANT]
-> The Windows executable is currently under review by [SignPath Foundation](https://signpath.org/),
-> so Windows 11 requires **Windows Security → App & browser control → Smart App Control** to remain
-> `Off` while installing and using the native build until the review is complete.
+> Windows 11 requires **Windows Security → App & browser control → Smart App Control** to remain
+> `Off` while installing and using the native build.
+> Its code signing through [SignPath Foundation](https://signpath.org/) will be applied for later.
 
 | Windows state | Can the native build be installed? |
 | --- | --- |
